@@ -72,6 +72,12 @@ Findings 2026-11-29 evening (listener = user node, firmware beta2 + RF diagnosti
   to the hourly SNTP), almost only between 08 and 23 h (one at 05:05), and became much more frequent:
   about 1/day on 21.–26.11., then 6 (27.), 5 (28.), 9 (29.).
 
+* User notes 2026-11-29 23:53: long blocks without records = no power. The node stood alternately at
+  the window and next to the TV (times not noted), so reception conditions changed. Suspect TV /
+  soundbar (outages 08–23 h); **TV surely off from ~01:45 on 30.11.** → compare noise / outages before
+  and after. Father's node sits on a DC UPS; user checks there on 30.11. for gaps / manipulation.
+  A stuck TX of the father's node cannot explain −74 dBm here (its frames arrive at about −97 dBm).
+
 Fix candidates, to be decided after the measurement: retransmit suppression (cancel the queued own
 retransmit when the same FCnt arrives via P2P), no TX start while a preamble / header is being received,
 recovery of a deaf radio (no IRQ for 2 periods + high RSSI → re-init RX).
