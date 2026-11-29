@@ -53,6 +53,18 @@ Findings 2026-11-29 evening (listener = user node, firmware beta2 + RF diagnosti
   aborted it: there is no listen-before-talk and no suppression of a retransmit already heard.
 * Direct reception works at the moment (−92 dBm, SNR +2), unlike earlier (snow / dry air).
 
+* CLAIM (user design: announce every transmission incl. FCnt, everyone else stays silent): in all
+  states since 2026-10-06 (git and the manual archives in ~/Code) the CLAIM (`0x01`, DevAddr only) is
+  sent only before a **downlink** reaction and only purges downlinks; P2P retransmits and time
+  broadcasts are never announced. `OnCadDone` exists, `Radio.StartCad()` is never called (no LBT).
+* Bus sharing: every IO expander / touch access is one I2C transaction under the `i2c_bus` mutex
+  (`components/bus/i2c_bus.c`), so no electrical collision. Remaining race: `tca9535_set_level`
+  read-modify-writes the shared `output_reg` shadow without a lock; besides the LoRa task (NSS, RST)
+  only `indev_reset()` writes at runtime (after 100 consecutive touch read errors, logged as
+  `indev_tp_read err, reset...`). During the deaf episode: 0 touch read errors, no reset.
+* The device radiates into the band: −86..−90 dBm at 864.0 MHz = 72nd harmonic of the 12 MHz RGB
+  pixel clock (not on the 868.3 MHz channel).
+
 Fix candidates, to be decided after the measurement: retransmit suppression (cancel the queued own
 retransmit when the same FCnt arrives via P2P), no TX start while a preamble / header is being received,
 recovery of a deaf radio (no IRQ for 2 periods + high RSSI → re-init RX).
