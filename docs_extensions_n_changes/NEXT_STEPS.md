@@ -36,6 +36,8 @@ systemd-run --user --unit=sensecap-logger python3 scripts/sensecap_serial_logger
 systemctl --user stop sensecap-logger                                                 # before flashing
 echo "lora_scan 863 870 25" > ~/sensecap_logs/esp32.cmd                                # console command via FIFO
 python3 scripts/sensecap_gap_analyze.py [--since "YYYY-MM-DD HH:MM"]                   # per-FCnt report
+systemd-run --user --unit=sensecap-deaf-probe python3 scripts/sensecap_deaf_probe.py   # auto rssi/scan on a deaf radio
+journalctl --user -u sensecap-deaf-probe                                              # what the probe did
 ```
 
 The analyzer classifies every FCnt as direct / P2P (forwarded or duplicate) / missing, lists IRQ events,
