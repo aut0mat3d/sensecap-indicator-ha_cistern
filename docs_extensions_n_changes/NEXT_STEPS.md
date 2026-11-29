@@ -38,6 +38,7 @@ echo "lora_scan 863 870 25" > ~/sensecap_logs/esp32.cmd                         
 python3 scripts/sensecap_gap_analyze.py [--since "YYYY-MM-DD HH:MM"]                   # per-FCnt report
 systemd-run --user --unit=sensecap-deaf-probe python3 scripts/sensecap_deaf_probe.py   # auto rssi/scan on a deaf radio
 journalctl --user -u sensecap-deaf-probe                                              # what the probe did
+echo "arc_dump depth raw 240" > ~/sensecap_logs/rp2040.cmd                             # RP2040 archive as CSV
 ```
 
 The analyzer classifies every FCnt as direct / P2P (forwarded or duplicate) / missing, lists IRQ events,
@@ -64,6 +65,12 @@ Findings 2026-11-29 evening (listener = user node, firmware beta2 + RF diagnosti
   `indev_tp_read err, reset...`). During the deaf episode: 0 touch read errors, no reset.
 * The device radiates into the band: −86..−90 dBm at 864.0 MHz = 72nd harmonic of the 12 MHz RGB
   pixel clock (not on the 868.3 MHz channel).
+
+* Archive history (RP2040 `arc_dump depth raw 240`, 20.11. 20:30 – 29.11. 23:35, 2631 buckets: 2262
+  REAL, 77 ESTIMATED, 3 HOLD, 289 without record; long blocks = device off / reboots / flashing):
+  short outages last 4–11 buckets (20–55 min), start uniformly over the minute of the hour (not tied
+  to the hourly SNTP), almost only between 08 and 23 h (one at 05:05), and became much more frequent:
+  about 1/day on 21.–26.11., then 6 (27.), 5 (28.), 9 (29.).
 
 Fix candidates, to be decided after the measurement: retransmit suppression (cancel the queued own
 retransmit when the same FCnt arrives via P2P), no TX start while a preamble / header is being received,

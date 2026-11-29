@@ -274,4 +274,31 @@ chart_data_point_t* data_storage_query_lttb(
 );
 
 
+/* ── Console archive access (USB console, see console.cpp) ───────────────────
+ * Output lines are CSV (for a PC tool as well as for reading):
+ *   ARC,raw,<dev>,<key>,<ts>,<local time>,<value>,<REAL|ESTIMATED|HOLD>
+ *   ARC,hour|day,<dev>,<key>,<ts>,<local time>,<avg>,<min>,<max>,<count>,<SOLID|DEGRADED>
+ *   ARC,end,<records>      ARC,error,<text>
+ * The dump runs in small steps from the core 1 loop and only writes while the USB console has
+ * room, so nothing is dropped and the UART link is never blocked. */
+
+/** List the archive channels (key, retention and newest record per level) */
+void data_storage_console_list(void);
+
+/**
+ * @brief Start a paced dump of one archive level.
+ * @param dev  DevAddr (hex, case-insensitive) or "*" for every device
+ * @param key  channel key, e.g. "depth"
+ * @param level 0 = raw, 1 = hour, 2 = day
+ * @param from_ts, to_ts  range [from_ts, to_ts[ (UTC)
+ * @return false if no channel matches or a dump is already running.
+ */
+bool data_storage_dump_start(const char* dev, const char* key, uint8_t level, uint32_t from_ts, uint32_t to_ts);
+
+/** Abort a running dump */
+void data_storage_dump_stop(void);
+
+/** One dump step; call from the core 1 loop with g_comm_mutex held (LittleFS access) */
+void data_storage_dump_step(void);
+
 #endif // DATA_STORAGE_HPP

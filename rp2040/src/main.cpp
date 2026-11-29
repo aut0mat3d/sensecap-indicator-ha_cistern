@@ -27,6 +27,7 @@
 #include "sdcard.hpp"
 #include "lorasensors.hpp"
 #include "data_storage.hpp"
+#include "console.hpp"
 #include "sensor_detect.hpp"
 #include "virtual_decoder.hpp"
 #include "debug_log.hpp"
@@ -1079,6 +1080,8 @@ void loop1()
     mutex_enter_blocking(&g_comm_mutex);
     sd_card_update(packetSerial);
     alarm_stream_step();
+    /* USB console commands and the paced archive dump (LittleFS reads, small steps) */
+    console_poll();
     mutex_exit(&g_comm_mutex);
 
     /* 4. System State Machine */

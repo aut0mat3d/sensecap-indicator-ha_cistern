@@ -1704,3 +1704,142 @@ uint32_t data_storage_get_saved_time(void) {
     littlefs_driver_close(f);
     return ts;
 }
+
+// ============================================================================
+// Console archive access (paced dump)
+// ============================================================================
+
+#define DUMP_RECORDS_PER_STEP  2     /* records written per core 1 pass */
+#define DUMP_MIN_CONSOLE_ROOM  200   /* bytes the USB console must have free before a step */
+
+static struct {
+    bool     active;
+    char     dev[17];        /* "" = every device */
+    char     key[32];
+    uint8_t  level;
+    uint32_t to_ts;
+    size_t   channel;        /* next channel index to check */
+    uint32_t cursor;         /* next timestamp within the current channel */
+    bool     in_channel;
+    uint32_t written;
+    uint32_t from_ts;
+} s_dump;
+
+static const char* const LEVEL_NAMES[ARC_LEVEL_COUNT] = { "raw", "hour", "day" };
+
+static void format_local(uint32_t ts, char* buf, size_t len) {
+    time_t t = (time_t)ts;
+    struct tm lt;
+    localtime_r(&t, &lt);
+    strftime(buf, len, "%Y-%m-%dT%H:%M:%S", &lt);
+}
+
+typedef struct {
+    const data_channel_t* ch;
+    uint8_t  level;
+    uint32_t count;
+    uint32_t last_ts;
+} dump_visit_ctx_t;
+
+static bool dump_visit(const void* record, void* ctx) {
+    dump_visit_ctx_t* c = (dump_visit_ctx_t*)ctx;
+    char when[24];
+    if (c->level == ARC_LEVEL_RAW) {
+        const arc_raw_record_t* r = (const arc_raw_record_t*)record;
+        format_local(r->ts, when, sizeof(when));
+        const char* flag = (r->flag == RT_FLAG_REAL) ? "REAL" : (r->flag == RT_FLAG_HOLD) ? "HOLD" : "ESTIMATED";
+        LogSerial.printf("ARC,raw,%s,%s,%lu,%s,%.3f,%s\r\n", c->ch->config.dev_addr, c->ch->config.key,
+                         (unsigned long)r->ts, when, r->value, flag);
+        c->last_ts = r->ts;
+    } else {
+        const arc_agg_record_t* a = (const arc_agg_record_t*)record;
+        format_local(a->ts, when, sizeof(when));
+        LogSerial.printf("ARC,%s,%s,%s,%lu,%s,%.3f,%.3f,%.3f,%lu,%s\r\n", LEVEL_NAMES[c->level],
+                         c->ch->config.dev_addr, c->ch->config.key, (unsigned long)a->ts, when, a->avg, a->min,
+                         a->max, (unsigned long)a->count, (a->flags & ARC_AGG_FLAG_DEGRADED) ? "DEGRADED" : "SOLID");
+        c->last_ts = a->ts;
+    }
+    c->count++;
+    return c->count < DUMP_RECORDS_PER_STEP;
+}
+
+static bool dump_channel_matches(const data_channel_t* ch) {
+    if (strcasecmp(ch->config.key, s_dump.key) != 0) return false;
+    return s_dump.dev[0] == '\0' || strcasecmp(ch->config.dev_addr, s_dump.dev) == 0;
+}
+
+void data_storage_console_list(void) {
+    LogSerial.printf("ARC,list,%u channels (LittleFS %s)\r\n", (unsigned)g_channel_count,
+                     littlefs_driver_is_mounted() ? "mounted" : "NOT mounted");
+    for (size_t i = 0; i < g_channel_count; i++) {
+        data_channel_t* ch = &g_channels[i];
+        for (uint8_t lv = 0; lv < ARC_LEVEL_COUNT; lv++) {
+            if (ch->arc.level[lv].keep_records == 0) continue;
+            uint8_t rec[sizeof(arc_agg_record_t)];
+            char first[24] = "--", last[24] = "--";
+            if (arc_read_first(&ch->arc, (arc_level_t)lv, rec)) format_local(*(uint32_t*)rec, first, sizeof(first));
+            if (arc_read_last(&ch->arc, (arc_level_t)lv, rec)) format_local(*(uint32_t*)rec, last, sizeof(last));
+            LogSerial.printf("ARC,channel,%s,%s,%s,keep %lu,%s,%s\r\n", ch->config.dev_addr, ch->config.key,
+                             LEVEL_NAMES[lv], (unsigned long)ch->arc.level[lv].keep_records, first, last);
+        }
+    }
+}
+
+bool data_storage_dump_start(const char* dev, const char* key, uint8_t level, uint32_t from_ts, uint32_t to_ts) {
+    if (s_dump.active || !key || level >= ARC_LEVEL_COUNT || to_ts <= from_ts) return false;
+    bool any = false;
+    memset(&s_dump, 0, sizeof(s_dump));
+    if (dev && strcmp(dev, "*") != 0) strncpy(s_dump.dev, dev, sizeof(s_dump.dev) - 1);
+    strncpy(s_dump.key, key, sizeof(s_dump.key) - 1);
+    for (size_t i = 0; i < g_channel_count; i++) {
+        if (dump_channel_matches(&g_channels[i])) any = true;
+    }
+    if (!any) return false;
+    s_dump.level = level;
+    s_dump.from_ts = from_ts;
+    s_dump.to_ts = to_ts;
+    s_dump.active = true;
+    return true;
+}
+
+void data_storage_dump_stop(void) {
+    if (!s_dump.active) return;
+    s_dump.active = false;
+    LogSerial.printf("ARC,end,%lu (stopped)\r\n", (unsigned long)s_dump.written);
+}
+
+void data_storage_dump_step(void) {
+    if (!s_dump.active) return;
+    if (LogSerial.availableForWrite() < DUMP_MIN_CONSOLE_ROOM) return; /* terminal slow: wait */
+    if (!littlefs_driver_is_mounted()) {
+        LogSerial.printf("ARC,error,LittleFS not mounted\r\n");
+        s_dump.active = false;
+        return;
+    }
+
+    /* Next matching channel */
+    while (!s_dump.in_channel) {
+        if (s_dump.channel >= g_channel_count) {
+            LogSerial.printf("ARC,end,%lu\r\n", (unsigned long)s_dump.written);
+            s_dump.active = false;
+            return;
+        }
+        if (dump_channel_matches(&g_channels[s_dump.channel])) {
+            s_dump.in_channel = true;
+            s_dump.cursor = s_dump.from_ts;
+        } else {
+            s_dump.channel++;
+        }
+    }
+
+    dump_visit_ctx_t ctx = { &g_channels[s_dump.channel], s_dump.level, 0, 0 };
+    arc_scan_range(&g_channels[s_dump.channel].arc, (arc_level_t)s_dump.level, s_dump.cursor, s_dump.to_ts,
+                   dump_visit, &ctx);
+    s_dump.written += ctx.count;
+    if (ctx.count < DUMP_RECORDS_PER_STEP) {
+        s_dump.in_channel = false;   /* channel finished */
+        s_dump.channel++;
+    } else {
+        s_dump.cursor = ctx.last_ts + 1;
+    }
+}
