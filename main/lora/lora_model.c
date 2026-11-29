@@ -5,6 +5,7 @@
 
 #include "esp_attr.h"
 #include "esp_random.h"
+#include "esp_timer.h"
 #include "lora_model.h"
 #include "radio.h"
 #include <stdint.h>
@@ -114,9 +115,277 @@ static volatile uint32_t s_pending_time_bcast_utc = 0;
 #define LORA_RX_CHECK_PERIOD_MS 2000
 #define SX126X_CHIP_MODE_RX     5
 
+/* ── RF diagnostics ([RF] line every 30 s) ─────────────────────────────────
+ * Counts what the LoRa task does anyway (IRQ poll, frame handling, 3 s noise sample), so the
+ * diagnostics add no SX1262 / IO expander traffic, except one sync word read-back per period.
+ * Written by the LoRa task only. */
+#define LORA_RF_DIAG_PERIOD_MS   30000
+#define LORA_RF_SPIKE_DB         10     /* noise sample this far above the floor is logged at once */
+
+static struct {
+    uint32_t irq_preamble, irq_hdr_ok, irq_hdr_err, irq_crc_err, irq_rx_done, irq_timeout;
+    uint32_t p2p, dup, direct, unknown, tx;
+    int16_t  noise_min, noise_max;
+    int32_t  noise_sum;
+    uint16_t noise_n;
+    uint32_t loop_gap_max_us, loop_max_us;
+} s_rfd;
+static float s_noise_floor_ema = 0.0f;   /* slow floor estimate for the spike detection (0 = none yet) */
+/* Noise episode: consecutive samples >= floor + LORA_RF_SPIKE_DB, logged at start and end */
+static bool     s_noise_ep_active = false;
+static uint32_t s_noise_ep_start_ms = 0;
+static int16_t  s_noise_ep_max = -200;
+
+/* SX1262 health: device errors (PLL lock, XOSC/TCXO start, calibrations; read and cleared) and
+ * the chip status. A radio that reports RX mode but has lost its PLL / TCXO receives nothing. */
+static void rf_diag_read_health(uint16_t *errors, uint8_t *chip_mode, uint8_t *cmd_status) {
+    RadioError_t err = SX126xGetDeviceErrors();
+    if (err.Value != 0) SX126xClearDeviceErrors();
+    RadioStatus_t st = SX126xGetStatus();
+    *errors = err.Value;
+    *chip_mode = st.Fields.ChipMode;
+    *cmd_status = st.Fields.CmdStatus;
+}
+
+static void rf_diag_reset(void) {
+    memset(&s_rfd, 0, sizeof(s_rfd));
+    s_rfd.noise_min = 0;
+    s_rfd.noise_max = -200;
+}
+
+static void rf_diag_noise_sample(int16_t rssi) {
+    if (s_rfd.noise_n == 0 || rssi < s_rfd.noise_min) s_rfd.noise_min = rssi;
+    if (s_rfd.noise_n == 0 || rssi > s_rfd.noise_max) s_rfd.noise_max = rssi;
+    s_rfd.noise_sum += rssi;
+    s_rfd.noise_n++;
+
+    uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    if (s_noise_floor_ema == 0.0f) {
+        s_noise_floor_ema = (float)rssi;
+    } else if ((float)rssi >= s_noise_floor_ema + LORA_RF_SPIKE_DB) {
+        /* Not folded into the floor: a strong or lasting interferer must not lift it */
+        if (!s_noise_ep_active) {
+            s_noise_ep_active = true;
+            s_noise_ep_start_ms = now_ms;
+            s_noise_ep_max = rssi;
+            uint16_t errors;
+            uint8_t mode, cmd;
+            rf_diag_read_health(&errors, &mode, &cmd);
+            ESP_LOGW("lora_rf", "[RF] noise episode start: %d dBm (floor %.0f dBm) | device errors 0x%04X, "
+                     "chip mode %u, cmd status %u", rssi, s_noise_floor_ema, errors, mode, cmd);
+        } else if (rssi > s_noise_ep_max) {
+            s_noise_ep_max = rssi;
+        }
+    } else {
+        if (s_noise_ep_active) {
+            s_noise_ep_active = false;
+            ESP_LOGW("lora_rf", "[RF] noise episode end: %lu s, max %d dBm (floor %.0f dBm)",
+                     (unsigned long)((now_ms - s_noise_ep_start_ms) / 1000), s_noise_ep_max, s_noise_floor_ema);
+        }
+        s_noise_floor_ema = s_noise_floor_ema * 0.9f + (float)rssi * 0.1f;
+    }
+}
+
+static void rf_diag_report(bool radio_idle) {
+    uint32_t nss_err = 0, busy_err = 0, busy_max_us = 0;
+    SX126xBoardGetDiag(&nss_err, &busy_err, &busy_max_us, true);
+
+    /* One register read per period: a corrupted SX1262 configuration (e.g. a lost or merged
+     * command) shows up as a wrong sync word while the chip still reports RX mode */
+    uint8_t sync[2] = {0, 0};
+    uint16_t errors = 0;
+    uint8_t mode = 0, cmd = 0;
+    if (radio_idle) {
+        SX126xReadRegisters(REG_LR_SYNCWORD, sync, 2);
+        rf_diag_read_health(&errors, &mode, &cmd);
+    }
+
+    int avg = s_rfd.noise_n ? (int)(s_rfd.noise_sum / s_rfd.noise_n) : 0;
+    ESP_LOGI("lora_rf",
+             "[RF] 30s: irq preamble %lu, hdr ok %lu, hdr err %lu, crc err %lu, rx done %lu, timeout %lu | "
+             "p2p %lu, dup %lu, direct %lu, unknown %lu | tx %lu | noise %d/%d/%d dBm (floor %.0f) | "
+             "loop gap max %lu ms, loop max %lu ms | nss err %lu, busy err %lu, busy max %lu ms | "
+             "sync 0x%02X%02X, errors 0x%04X, mode %u, cmd %u | recoveries %lu%s",
+             (unsigned long)s_rfd.irq_preamble, (unsigned long)s_rfd.irq_hdr_ok, (unsigned long)s_rfd.irq_hdr_err,
+             (unsigned long)s_rfd.irq_crc_err, (unsigned long)s_rfd.irq_rx_done, (unsigned long)s_rfd.irq_timeout,
+             (unsigned long)s_rfd.p2p, (unsigned long)s_rfd.dup, (unsigned long)s_rfd.direct,
+             (unsigned long)s_rfd.unknown, (unsigned long)s_rfd.tx,
+             s_rfd.noise_n ? s_rfd.noise_min : 0, avg, s_rfd.noise_n ? s_rfd.noise_max : 0, s_noise_floor_ema,
+             (unsigned long)(s_rfd.loop_gap_max_us / 1000), (unsigned long)(s_rfd.loop_max_us / 1000),
+             (unsigned long)nss_err, (unsigned long)busy_err, (unsigned long)(busy_max_us / 1000),
+             sync[0], sync[1], errors, mode, cmd, (unsigned long)s_radio_recover_count,
+             s_noise_ep_active ? " | NOISE EPISODE ACTIVE" : "");
+    rf_diag_reset();
+}
+
+/* ── Console RF diagnostics (rssi / scan / frequency override) ──────────── */
+
+static void lora_model_restore_rx(void);
+
+typedef enum { RF_DIAG_IDLE = 0, RF_DIAG_RSSI, RF_DIAG_SCAN } rf_diag_mode_t;
+
+typedef struct {
+    rf_diag_mode_t mode;
+    uint32_t start_hz, stop_hz, step_hz;
+    uint16_t samples;
+    uint32_t override_hz;      /* request: 0 = back to the configured channel */
+} rf_diag_request_t;
+
+static rf_diag_request_t s_diag_req;
+static volatile bool     s_diag_req_pending = false;   /* request handed over, not yet taken */
+static volatile bool     s_diag_override_pending = false;
+
+/* Running job (LoRa task only) */
+static rf_diag_mode_t s_diag_mode = RF_DIAG_IDLE;
+static uint32_t s_diag_freq = 0, s_diag_stop = 0, s_diag_step = 0;
+static uint16_t s_diag_samples = 0, s_diag_n = 0;
+static int16_t  s_diag_min = 0, s_diag_max = 0;
+static int32_t  s_diag_sum = 0;
+static uint32_t s_diag_settle_until = 0;
+static uint32_t s_diag_best_hz = 0;
+static int16_t  s_diag_best = -200;
+static uint32_t s_freq_override_hz = 0;   /* active RX frequency override, 0 = none */
+
+static uint32_t rx_channel_hz(void) {
+    return s_freq_override_hz ? s_freq_override_hz : g_rf_cfg.rf_frequency_hz;
+}
+
+static bool diag_busy(void) {
+    return s_diag_req_pending || s_diag_mode != RF_DIAG_IDLE;
+}
+
+bool lora_model_request_rssi(uint16_t samples) {
+    if (!g_radio_active || diag_busy() || samples == 0) return false;
+    s_diag_req.mode = RF_DIAG_RSSI;
+    s_diag_req.samples = samples;
+    __atomic_store_n(&s_diag_req_pending, true, __ATOMIC_RELEASE);
+    return true;
+}
+
+bool lora_model_request_scan(uint32_t start_hz, uint32_t stop_hz, uint32_t step_hz, uint16_t samples) {
+    if (!g_radio_active || diag_busy() || step_hz == 0 || samples == 0 || stop_hz < start_hz) return false;
+    if (start_hz < LORA_DIAG_FREQ_MIN_HZ || stop_hz > LORA_DIAG_FREQ_MAX_HZ) return false;
+    if ((stop_hz - start_hz) / step_hz + 1 > LORA_DIAG_SCAN_MAX_STEPS) return false;
+    s_diag_req.mode = RF_DIAG_SCAN;
+    s_diag_req.start_hz = start_hz;
+    s_diag_req.stop_hz = stop_hz;
+    s_diag_req.step_hz = step_hz;
+    s_diag_req.samples = samples;
+    __atomic_store_n(&s_diag_req_pending, true, __ATOMIC_RELEASE);
+    return true;
+}
+
+bool lora_model_request_freq_override(uint32_t freq_hz) {
+    if (!g_radio_active || diag_busy() || s_diag_override_pending) return false;
+    if (freq_hz != 0 && (freq_hz < LORA_DIAG_FREQ_MIN_HZ || freq_hz > LORA_DIAG_FREQ_MAX_HZ)) return false;
+    s_diag_req.override_hz = freq_hz;
+    __atomic_store_n(&s_diag_override_pending, true, __ATOMIC_RELEASE);
+    return true;
+}
+
+static void diag_tune(uint32_t freq_hz) {
+    Radio.Standby();
+    Radio.SetChannel(freq_hz);
+    SX126xClearIrqStatus(0xFFFF);
+    lora_model_restore_rx();
+}
+
+static void diag_sample_start(void) {
+    s_diag_n = 0;
+    s_diag_sum = 0;
+    s_diag_min = 0;
+    s_diag_max = -200;
+}
+
+static void diag_sample_add(int16_t rssi) {
+    if (s_diag_n == 0 || rssi < s_diag_min) s_diag_min = rssi;
+    if (s_diag_n == 0 || rssi > s_diag_max) s_diag_max = rssi;
+    s_diag_sum += rssi;
+    s_diag_n++;
+}
+
+/* One step of the running diagnostics job; called by lora_model_update while no TX is running */
+static void rf_diag_step(uint32_t now_ms) {
+    if (__atomic_load_n(&s_diag_override_pending, __ATOMIC_ACQUIRE)) {
+        s_freq_override_hz = s_diag_req.override_hz;
+        __atomic_store_n(&s_diag_override_pending, false, __ATOMIC_RELEASE);
+        diag_tune(rx_channel_hz());
+        if (s_freq_override_hz) {
+            ESP_LOGW("lora_rf", "[RF] RX frequency override %.3f MHz (configured %.3f MHz), TX suppressed",
+                     s_freq_override_hz / 1e6, g_rf_cfg.rf_frequency_hz / 1e6);
+        } else {
+            ESP_LOGW("lora_rf", "[RF] RX frequency back to %.3f MHz", g_rf_cfg.rf_frequency_hz / 1e6);
+        }
+    }
+
+    if (s_diag_mode == RF_DIAG_IDLE) {
+        if (!__atomic_load_n(&s_diag_req_pending, __ATOMIC_ACQUIRE)) return;
+        s_diag_mode = s_diag_req.mode;
+        s_diag_samples = s_diag_req.samples;
+        __atomic_store_n(&s_diag_req_pending, false, __ATOMIC_RELEASE);
+        diag_sample_start();
+        if (s_diag_mode == RF_DIAG_SCAN) {
+            s_diag_freq = s_diag_req.start_hz;
+            s_diag_stop = s_diag_req.stop_hz;
+            s_diag_step = s_diag_req.step_hz;
+            s_diag_best = -200;
+            s_diag_best_hz = 0;
+            ESP_LOGI("lora_rf", "[RF] scan %.3f .. %.3f MHz, step %lu kHz, %u samples/step",
+                     s_diag_freq / 1e6, s_diag_stop / 1e6, (unsigned long)(s_diag_step / 1000), s_diag_samples);
+            diag_tune(s_diag_freq);
+            s_diag_settle_until = now_ms + 5;
+        }
+        return;
+    }
+
+    if (s_diag_mode == RF_DIAG_RSSI) {
+        diag_sample_add(Radio.Rssi(MODEM_LORA));
+        if (s_diag_n >= s_diag_samples) {
+            ESP_LOGI("lora_rf", "[RF] rssi %.3f MHz: %u samples, min %d, avg %ld, max %d dBm",
+                     rx_channel_hz() / 1e6, s_diag_n, s_diag_min, (long)(s_diag_sum / s_diag_n), s_diag_max);
+            s_diag_mode = RF_DIAG_IDLE;
+        }
+        return;
+    }
+
+    /* RF_DIAG_SCAN */
+    if ((int32_t)(now_ms - s_diag_settle_until) < 0) return;
+    diag_sample_add(Radio.Rssi(MODEM_LORA));
+    if (s_diag_n < s_diag_samples) return;
+
+    long avg = (long)(s_diag_sum / s_diag_n);
+    ESP_LOGI("lora_rf", "[RF] scan %.3f MHz: min %d, avg %ld, max %d dBm", s_diag_freq / 1e6, s_diag_min, avg, s_diag_max);
+    if (s_diag_max > s_diag_best) {
+        s_diag_best = s_diag_max;
+        s_diag_best_hz = s_diag_freq;
+    }
+    if (s_diag_freq + s_diag_step > s_diag_stop) {
+        diag_tune(rx_channel_hz());
+        ESP_LOGI("lora_rf", "[RF] scan done: strongest %d dBm at %.3f MHz, back on %.3f MHz",
+                 s_diag_best, s_diag_best_hz / 1e6, rx_channel_hz() / 1e6);
+        s_diag_mode = RF_DIAG_IDLE;
+        return;
+    }
+    s_diag_freq += s_diag_step;
+    diag_tune(s_diag_freq);
+    diag_sample_start();
+    s_diag_settle_until = now_ms + 5;
+}
+
 static void lora_model_task(void *pvParameters) {
+    int64_t last_start_us = 0;
+    rf_diag_reset();
     while (1) {
+        /* Loop timing: a stalled I2C bus (NSS / BUSY via the IO expander) would stop this task
+         * together with its watchdogs */
+        int64_t start_us = esp_timer_get_time();
+        if (last_start_us != 0 && (uint32_t)(start_us - last_start_us) > s_rfd.loop_gap_max_us) {
+            s_rfd.loop_gap_max_us = (uint32_t)(start_us - last_start_us);
+        }
+        last_start_us = start_us;
         lora_model_update();
+        uint32_t dur_us = (uint32_t)(esp_timer_get_time() - start_us);
+        if (dur_us > s_rfd.loop_max_us) s_rfd.loop_max_us = dur_us;
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
@@ -178,7 +447,8 @@ static void lora_model_apply_rf_config(void) {
         radio_hw_initialized = true;
     }
 
-    /* 4. Set Channel Frequency */
+    /* 4. Set Channel Frequency (a reload ends a console frequency override) */
+    s_freq_override_hz = 0;
     Radio.SetChannel(g_rf_cfg.rf_frequency_hz);
 
     /* 5. Bandwidth & Coding Rate Normalization */
@@ -632,8 +902,12 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
         memcpy(&remote_utc, &payload[10], 4);
         size_t tlv_len = size - 14;
 
-        ESP_LOGI(TAG, "P2P RETRANSMIT frame received for DevAddr: 0x%08lX (FCnt: %u, TTL: %u, Size: %u)",
-                 (unsigned long)rx_dev_addr, fcnt, ttl, (unsigned)tlv_len);
+        /* Clock offset sender - receiver (both valid): shows whether master and listener agree */
+        uint32_t local_utc = (uint32_t)time(NULL);
+        long utc_offset = (remote_utc > 1700000000 && local_utc > 1700000000) ? (long)remote_utc - (long)local_utc : 0;
+        ESP_LOGI(TAG, "P2P RETRANSMIT frame received for DevAddr: 0x%08lX (FCnt: %u, TTL: %u, Size: %u, "
+                 "remote UTC %lu, offset %ld s)",
+                 (unsigned long)rx_dev_addr, fcnt, ttl, (unsigned)tlv_len, (unsigned long)remote_utc, utc_offset);
 
         /* DevAddr whitelist check: only accept retransmitted frames for known enabled devices */
         int matched_idx = -1;
@@ -644,6 +918,7 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
             }
         }
         if (matched_idx < 0) {
+            s_rfd.unknown++;
             ESP_LOGW(TAG, "Ignored P2P RETRANSMIT from unknown DevAddr: 0x%08lX", (unsigned long)rx_dev_addr);
             Radio.RxBoosted(0);
             return;
@@ -671,12 +946,14 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
 
         /* STEP 2: Anti-looping duplicate telemetry check */
         if (is_duplicate_frame(rx_dev_addr, fcnt)) {
+            s_rfd.dup++;
             ESP_LOGI(TAG, "Duplicate P2P RETRANSMIT telemetry frame discarded (DevAddr: 0x%08lX, FCnt: %u)",
                      (unsigned long)rx_dev_addr, fcnt);
             Radio.RxBoosted(0);
             return;
         }
         add_duplicate_frame(rx_dev_addr, fcnt);
+        s_rfd.p2p++;
 
         /* STEP 3: Decrypt Mesh payload and construct synthetic LoRaWAN frame for RP2040 */
         uint8_t decrypted_tlv[200] = {0};
@@ -742,7 +1019,9 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
             st->rx_count++;
             st->is_p2p_relayed = false;
             st->state = LORA_DEV_ST_ONLINE;
+            s_rfd.direct++;
         } else {
+            s_rfd.unknown++;
             ESP_LOGW(TAG, "Ignored frame from unknown DevAddr: 0x%08lX", (unsigned long)rx_dev_addr);
         }
 
@@ -1030,6 +1309,13 @@ void lora_model_update(void) {
         extern volatile bool IrqFired;
         uint16_t irq = SX126xGetIrqStatus();
         if (irq != 0) {
+            /* RadioIrqProcess() clears what it reads, so each set bit here is a new event */
+            if (irq & IRQ_PREAMBLE_DETECTED) s_rfd.irq_preamble++;
+            if (irq & IRQ_HEADER_VALID)      s_rfd.irq_hdr_ok++;
+            if (irq & IRQ_HEADER_ERROR)      s_rfd.irq_hdr_err++;
+            if (irq & IRQ_CRC_ERROR)         s_rfd.irq_crc_err++;
+            if (irq & IRQ_RX_DONE)           s_rfd.irq_rx_done++;
+            if (irq & IRQ_RX_TX_TIMEOUT)     s_rfd.irq_timeout++;
             ESP_LOGI(TAG, "RAW SX1262 IRQ: 0x%04X | Preamble:%d | SyncOk:%d | HdrOk:%d | HdrErr:%d | CrcErr:%d | RxDone:%d",
                      irq,
                      (irq & 0x0004) ? 1 : 0,  /* Bit 2: Preamble Detected */
@@ -1076,6 +1362,22 @@ void lora_model_update(void) {
             enqueue_time_broadcast(pending_utc);
         }
 
+        /* Console RF diagnostics: one radio access per cycle */
+        if (!g_tx_in_progress) {
+            rf_diag_step(now_ms);
+        }
+
+        /* Off-channel (scan or frequency override): no transmissions; frames due meanwhile are
+         * dropped instead of being sent on a foreign frequency */
+        if (!g_tx_in_progress && (s_diag_mode == RF_DIAG_SCAN || s_freq_override_hz != 0)) {
+            for (size_t i = 0; i < MAX_TX_QUEUE_SIZE; i++) {
+                if (g_tx_queue[i].valid && now_ms >= g_tx_queue[i].target_timestamp_ms) {
+                    ESP_LOGW("lora_rf", "[RF] TX type %d dropped (off-channel diagnostics)", g_tx_queue[i].msg_type);
+                    g_tx_queue[i].valid = false;
+                }
+            }
+        }
+
         /* Process TX Queue if no transmission is active */
         if (!g_tx_in_progress) {
             int selected_idx = -1;
@@ -1118,6 +1420,7 @@ void lora_model_update(void) {
 
                 g_tx_in_progress = true;
                 s_tx_start_ms = now_ms;
+                s_rfd.tx++;
 
                 uint8_t bw_idx = 0;
                 if (g_rf_cfg.rf_bandwidth_khz >= 500) bw_idx = 2;
@@ -1146,11 +1449,21 @@ void lora_model_update(void) {
             }
         }
 
+        /* RF diagnostics line */
+        static uint32_t last_rf_diag = 0;
+        if (now_ms - last_rf_diag >= LORA_RF_DIAG_PERIOD_MS) {
+            last_rf_diag = now_ms;
+            rf_diag_report(!g_tx_in_progress);
+        }
+
         /* Heartbeat / Noise Floor Logging & UI Event */
         static uint32_t last_rssi_check = 0;
         if (now_ms - last_rssi_check >= 3000) {
             last_rssi_check = now_ms;
             s_last_noise_floor = Radio.Rssi(MODEM_LORA);
+            if (!g_tx_in_progress && s_diag_mode != RF_DIAG_SCAN && s_freq_override_hz == 0) {
+                rf_diag_noise_sample(s_last_noise_floor);
+            }
 
             struct view_data_lora_diag diag_evt = {
                 .rssi = 0,

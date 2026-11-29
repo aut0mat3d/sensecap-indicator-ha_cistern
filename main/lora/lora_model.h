@@ -347,6 +347,30 @@ void lora_model_purge_downlink_for_devaddr(uint32_t dev_addr);
  */
 bool lora_model_enqueue_time_broadcast(uint32_t utc_timestamp);
 
+/* ── RF diagnostics (console) ──────────────────────────────────────────────
+ * Safe to call from any task: the request is handed to the LoRa task, which owns the SX1262 and
+ * runs it step by step (one radio access per cycle, never blocking). Results are logged with the
+ * tag "lora_rf". A new request is refused (false) while another one is running. */
+
+/** Measure the instantaneous RSSI `samples` times (one per LoRa cycle, ~10 ms) on the RX channel */
+bool lora_model_request_rssi(uint16_t samples);
+
+/**
+ * @brief Step the receiver from start_hz to stop_hz and log the RSSI per step (`samples` readings
+ *        each), then return to the RX channel. No transmissions while it runs.
+ */
+bool lora_model_request_scan(uint32_t start_hz, uint32_t stop_hz, uint32_t step_hz, uint16_t samples);
+
+/**
+ * @brief Receive on another frequency until called with 0 or the radio is reconfigured (not stored).
+ *        While active nothing is transmitted (no P2P frames on a foreign channel).
+ */
+bool lora_model_request_freq_override(uint32_t freq_hz);
+
+#define LORA_DIAG_FREQ_MIN_HZ   850000000UL
+#define LORA_DIAG_FREQ_MAX_HZ   930000000UL
+#define LORA_DIAG_SCAN_MAX_STEPS 400
+
 #ifdef __cplusplus
 }
 #endif

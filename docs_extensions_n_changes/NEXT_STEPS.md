@@ -21,17 +21,41 @@ detail page of section 3 is verified on the test unit, `interval_sec` (3.4) stil
 Flash state: slave = LoRa IRQ fix + touch fix (not yet the time-broadcast / RNG fix). Master = LoRa IRQ
 fix only (kept on purpose as ghost-touch reference).
 
-## 2. Running verification
+## 2. Running verification: P2P / reception gaps (since 2026-11-29)
 
-Slave log: `picocom -b 115200 /dev/ttyUSB0 -g ~/sensecap_$(date +%F).log`
+Symptom (user): roughly hourly 3 grey (substitute) bars + 1 black (gap) in the 5-minute depth bars,
+sometimes a single grey bar. Topology: two masters with the session keys and TTL 2 (father's node,
+this node at the user); both may receive the sensor directly and both retransmit in the same random
+window 1.5–2.8 s after the uplink. Archive rule: a grey bar is a really missing frame (an empty bucket
+becomes ESTIMATED once `last_rx + 300 + 15 + 6 s` passed); "3 grey + 1 black" = ≥ 4 missing frames.
+
+Tooling:
 
 ```sh
-# -a is required: picocom logs contain binary bytes, plain grep only says "binary file matches"
-grep -anE "watchdog|touch read errors [1-9]" ~/sensecap_*.log
+systemd-run --user --unit=sensecap-logger python3 scripts/sensecap_serial_logger.py   # both consoles, 2 h files
+systemctl --user stop sensecap-logger                                                 # before flashing
+echo "lora_scan 863 870 25" > ~/sensecap_logs/esp32.cmd                                # console command via FIFO
+python3 scripts/sensecap_gap_analyze.py [--since "YYYY-MM-DD HH:MM"]                   # per-FCnt report
 ```
 
-| Observation | Meaning / next action |
-|---|---|
+The analyzer classifies every FCnt as direct / P2P (forwarded or duplicate) / missing, lists IRQ events,
+own TX and noise around each missing frame, radio silence periods and archive substitutes without loss.
+
+Findings 2026-11-29 evening (listener = user node, firmware beta2 + RF diagnostics):
+* 22:49:52 – 23:06 (reboot): RSSI sample stuck at −74 dBm (floor −97), **no IRQ at all** for 16 min
+  although the sensor sends every 5 min; chip mode RX, sync word ok, no watchdog. Gone with the reboot;
+  a scan right after showed no carrier 863–870 MHz. Suspect: a deaf radio state that only a reconfigure
+  (own TX → `lora_model_restore_rx`, e.g. the hourly SNTP time broadcast) ends. Device errors are logged
+  since 23:13 to catch PLL / TCXO faults when it recurs.
+* Own retransmit started 0.3 s into the reception of the other master's retransmit (header valid) and
+  aborted it: there is no listen-before-talk and no suppression of a retransmit already heard.
+* Direct reception works at the moment (−92 dBm, SNR +2), unlike earlier (snow / dry air).
+
+Fix candidates, to be decided after the measurement: retransmit suppression (cancel the queued own
+retransmit when the same FCnt arrives via P2P), no TX start while a preamble / header is being received,
+recovery of a deaf radio (no IRQ for 2 periods + high RSSI → re-init RX).
+
+---|---|
 | `RX watchdog ... chip mode 2` right after `Enqueued Standalone P2P Time Broadcast` | Expected on firmware without the RNG fix; must disappear after flashing it. |
 | Any other `TX watchdog` / `RX watchdog` | A further radio stall path exists; look at the 50 lines before it. |
 | `touch read errors N` > 0 | I2C read errors happen; each would have been a ghost press before the fix. |

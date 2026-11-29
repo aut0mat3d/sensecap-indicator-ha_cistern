@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "bsp_i2c.h"
+#include "esp_timer.h"
 
 //#define SX126X_SPI_DBUG 
 
@@ -34,6 +35,28 @@ static const char *TAG = "sx126x";
 
 static RadioOperatingModes_t OperatingMode;
 static bool init_flag = false;
+
+/* [CISTERN PATCH] Diagnostics of the IO expander path (NSS and BUSY run over the PCA9535 on the
+ * I2C bus shared with the touch panel). Counters only, no change of the access sequence:
+ * a failed NSS write silently loses / merges an SX1262 command, a failed BUSY read is retried. */
+static volatile uint32_t s_diag_nss_err = 0;
+static volatile uint32_t s_diag_busy_read_err = 0;
+static volatile uint32_t s_diag_busy_max_us = 0;
+
+static inline void nss_set(bool level)
+{
+    if (p_io_expander->set_level(EXPANDER_IO_RADIO_NSS, level) != ESP_OK) {
+        s_diag_nss_err++;
+    }
+}
+
+void SX126xBoardGetDiag(uint32_t *nss_err, uint32_t *busy_read_err, uint32_t *busy_max_us, bool reset_max)
+{
+    if (nss_err) *nss_err = s_diag_nss_err;
+    if (busy_read_err) *busy_read_err = s_diag_busy_read_err;
+    if (busy_max_us) *busy_max_us = s_diag_busy_max_us;
+    if (reset_max) s_diag_busy_max_us = 0;
+}
 
 static void IRAM_ATTR gpio_isr_handler(void* arg)
 {
@@ -127,7 +150,7 @@ static uint8_t spi_transfer(uint8_t* data_in, uint8_t* data_out, size_t DataLeng
 
 void SX126xIoInit( void )
 {
-    p_io_expander->set_level(EXPANDER_IO_RADIO_NSS, 1);
+    nss_set(1);
     p_io_expander->set_direction(EXPANDER_IO_RADIO_NSS, 1); //output
     p_io_expander->set_direction(EXPANDER_IO_RADIO_RST, 1); //output
     p_io_expander->set_direction(EXPANDER_IO_RADIO_BUSY, 0); //input
@@ -258,12 +281,17 @@ void SX126xReset( void )
 void SX126xWaitOnBusy( void )
 {
     uint8_t pin_val;
+    int64_t start_us = esp_timer_get_time();
     while(1) {
         esp_err_t ret = p_io_expander->read_input_pins(&pin_val);
         if( ret == ESP_OK ) {
             if( !(pin_val & (0x01 << EXPANDER_IO_RADIO_BUSY)) ) {
+                uint32_t waited_us = (uint32_t)(esp_timer_get_time() - start_us);
+                if (waited_us > s_diag_busy_max_us) s_diag_busy_max_us = waited_us;
                 return;
             }
+        } else {
+            s_diag_busy_read_err++;
         }
         vTaskDelay(2 / portTICK_PERIOD_MS);
     }
@@ -272,12 +300,12 @@ void SX126xWaitOnBusy( void )
 void SX126xWakeup( void )
 {
     xSemaphoreTake(radio_mutex, portMAX_DELAY);
-    p_io_expander->set_level(EXPANDER_IO_RADIO_NSS, 0);
+    nss_set(0);
     uint8_t tx_buf[2];
     tx_buf[0] = RADIO_GET_STATUS;
     tx_buf[1] = 0x00;
     spi_write_byte(( uint8_t *)tx_buf, sizeof(tx_buf));
-    p_io_expander->set_level(EXPANDER_IO_RADIO_NSS, 1);
+    nss_set(1);
     xSemaphoreGive(radio_mutex);
 
     SX126xWaitOnBusy( );
@@ -290,10 +318,10 @@ void SX126xWriteCommand( RadioCommands_t command, uint8_t *buffer, uint16_t size
     SX126xCheckDeviceReady( );
 
     xSemaphoreTake(radio_mutex, portMAX_DELAY);
-    p_io_expander->set_level(EXPANDER_IO_RADIO_NSS, 0);
+    nss_set(0);
     spi_write_byte(( uint8_t *)&command, 1);
     spi_write_byte( buffer, size);
-    p_io_expander->set_level(EXPANDER_IO_RADIO_NSS, 1);
+    nss_set(1);
     xSemaphoreGive(radio_mutex);
 
     if( command != RADIO_SET_SLEEP )
@@ -309,12 +337,12 @@ uint8_t SX126xReadCommand( RadioCommands_t command, uint8_t *buffer, uint16_t si
     SX126xCheckDeviceReady( );
 
     xSemaphoreTake(radio_mutex, portMAX_DELAY);
-    p_io_expander->set_level(EXPANDER_IO_RADIO_NSS, 0);
+    nss_set(0);
     spi_write_byte(( uint8_t *)&command, 1);
     uint8_t data = 0x00;
     spi_transfer(&data, &status, 1);
     spi_read_byte(buffer, size);
-    p_io_expander->set_level(EXPANDER_IO_RADIO_NSS, 1);
+    nss_set(1);
     xSemaphoreGive(radio_mutex);
 
     SX126xWaitOnBusy( );
@@ -327,14 +355,14 @@ void SX126xWriteRegisters( uint16_t address, uint8_t *buffer, uint16_t size )
     SX126xCheckDeviceReady( );
 
     xSemaphoreTake(radio_mutex, portMAX_DELAY);
-    p_io_expander->set_level(EXPANDER_IO_RADIO_NSS, 0);
+    nss_set(0);
     uint8_t tx_buf[3];
     tx_buf[0] = RADIO_WRITE_REGISTER;
     tx_buf[1] = ( address & 0xFF00 ) >> 8;
     tx_buf[2] = address & 0x00FF;
     spi_write_byte(( uint8_t *)tx_buf, 3);
     spi_write_byte( buffer, size);
-    p_io_expander->set_level(EXPANDER_IO_RADIO_NSS, 1);
+    nss_set(1);
     xSemaphoreGive(radio_mutex);
 
     SX126xWaitOnBusy( );
@@ -350,7 +378,7 @@ void SX126xReadRegisters( uint16_t address, uint8_t *buffer, uint16_t size )
     SX126xCheckDeviceReady( );
 
     xSemaphoreTake(radio_mutex, portMAX_DELAY);
-    p_io_expander->set_level(EXPANDER_IO_RADIO_NSS, 0);
+    nss_set(0);
     uint8_t tx_buf[4];
     tx_buf[0] = RADIO_READ_REGISTER;
     tx_buf[1] = ( address & 0xFF00 ) >> 8;
@@ -358,7 +386,7 @@ void SX126xReadRegisters( uint16_t address, uint8_t *buffer, uint16_t size )
     tx_buf[3] = 0;
     spi_write_byte(( uint8_t *)tx_buf, 4);
     spi_read_byte(buffer, size);
-    p_io_expander->set_level(EXPANDER_IO_RADIO_NSS, 1);
+    nss_set(1);
     xSemaphoreGive(radio_mutex);
 
     SX126xWaitOnBusy( );
@@ -376,13 +404,13 @@ void SX126xWriteBuffer( uint8_t offset, uint8_t *buffer, uint8_t size )
     SX126xCheckDeviceReady( );
 
     xSemaphoreTake(radio_mutex, portMAX_DELAY);
-    p_io_expander->set_level(EXPANDER_IO_RADIO_NSS, 0);
+    nss_set(0);
     uint8_t tx_buf[2];
     tx_buf[0] = RADIO_WRITE_BUFFER;
     tx_buf[1] = offset;
     spi_write_byte(( uint8_t *)tx_buf, sizeof(tx_buf));
     spi_write_byte( buffer, size);
-    p_io_expander->set_level(EXPANDER_IO_RADIO_NSS, 1);
+    nss_set(1);
     xSemaphoreGive(radio_mutex);
 
     SX126xWaitOnBusy( );
@@ -393,7 +421,7 @@ void SX126xReadBuffer( uint8_t offset, uint8_t *buffer, uint8_t size )
     SX126xCheckDeviceReady( );
 
     xSemaphoreTake(radio_mutex, portMAX_DELAY);
-    p_io_expander->set_level(EXPANDER_IO_RADIO_NSS, 0);
+    nss_set(0);
     uint8_t tx_buf[3];
     tx_buf[0] = RADIO_READ_BUFFER;
     tx_buf[1] = offset;
@@ -401,7 +429,7 @@ void SX126xReadBuffer( uint8_t offset, uint8_t *buffer, uint8_t size )
     spi_write_byte(( uint8_t *)tx_buf, sizeof(tx_buf));
     spi_read_byte(buffer, size);
 
-    p_io_expander->set_level(EXPANDER_IO_RADIO_NSS, 1);
+    nss_set(1);
     xSemaphoreGive(radio_mutex);
     
     SX126xWaitOnBusy( );

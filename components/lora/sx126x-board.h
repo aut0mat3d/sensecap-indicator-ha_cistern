@@ -167,6 +167,14 @@ uint32_t SX126xGetBoardTcxoWakeupTime( void );
 uint32_t SX126xGetDio1PinState( void );
 
 /*!
+ * \brief [CISTERN PATCH] Diagnostics of the IO expander path: failed NSS writes, failed BUSY
+ *        reads (both cumulative since boot) and the longest BUSY wait in microseconds.
+ *
+ * \param [IN] reset_max  true: restart the BUSY maximum after reading it
+ */
+void SX126xBoardGetDiag( uint32_t *nss_err, uint32_t *busy_read_err, uint32_t *busy_max_us, bool reset_max );
+
+/*!
  * \brief Gets the current Radio OperationMode variable
  *
  * \retval      RadioOperatingModes_t last operating mode

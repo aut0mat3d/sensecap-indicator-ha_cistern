@@ -8,6 +8,7 @@
 #include "indicator_util.h"
 
 #include "rp2040.h"
+#include "lora_model.h"
 #include "view_data.h"
 #include "chart_query_scheduler.h"
 #include "alarm_model.h"
@@ -316,6 +317,95 @@ static void register_lora_inject(void) {
     ESP_ERROR_CHECK(esp_console_cmd_register(&cmd));
 }
 
+/* ── LoRa RF diagnostics ───────────────────────────────────────────────── */
+
+/* Parse a frequency in MHz ("868.3") into Hz; false if not a number */
+static bool parse_mhz(const char *txt, uint32_t *out_hz) {
+    char *end = NULL;
+    double mhz = strtod(txt, &end);
+    if (!end || end == txt || *end != '\0' || mhz <= 0.0) return false;
+    *out_hz = (uint32_t)(mhz * 1e6 + 0.5);
+    return true;
+}
+
+static int cmd_lora_rssi(int argc, char **argv) {
+    long samples = (argc >= 2) ? strtol(argv[1], NULL, 10) : 20;
+    if (samples < 1 || samples > 1000) {
+        printf("Usage: lora_rssi [samples 1..1000] (default 20, one per ~10 ms)\n");
+        return 1;
+    }
+    if (!lora_model_request_rssi((uint16_t)samples)) {
+        printf("Refused: radio not active or another RF diagnostic is running.\n");
+        return 1;
+    }
+    printf("RSSI measurement started; result in the log (tag lora_rf).\n");
+    return 0;
+}
+
+static int cmd_lora_scan(int argc, char **argv) {
+    uint32_t start_hz, stop_hz;
+    if (argc < 4 || !parse_mhz(argv[1], &start_hz) || !parse_mhz(argv[2], &stop_hz)) {
+        printf("Usage: lora_scan <start_mhz> <stop_mhz> <step_khz> [samples per step, default 10]\n"
+               "       e.g. lora_scan 863 870 25\n");
+        return 1;
+    }
+    long step_khz = strtol(argv[3], NULL, 10);
+    long samples = (argc >= 5) ? strtol(argv[4], NULL, 10) : 10;
+    if (step_khz < 5 || samples < 1 || samples > 100) {
+        printf("step_khz >= 5, samples 1..100\n");
+        return 1;
+    }
+    if (!lora_model_request_scan(start_hz, stop_hz, (uint32_t)step_khz * 1000U, (uint16_t)samples)) {
+        printf("Refused: radio not active, another RF diagnostic is running, range outside %lu..%lu MHz "
+               "or more than %d steps.\n",
+               (unsigned long)(LORA_DIAG_FREQ_MIN_HZ / 1000000UL), (unsigned long)(LORA_DIAG_FREQ_MAX_HZ / 1000000UL),
+               LORA_DIAG_SCAN_MAX_STEPS);
+        return 1;
+    }
+    printf("Scan started (no transmissions meanwhile); results in the log (tag lora_rf).\n");
+    return 0;
+}
+
+static int cmd_lora_freq(int argc, char **argv) {
+    uint32_t hz = 0;
+    if (argc < 2 || (strcmp(argv[1], "off") != 0 && !parse_mhz(argv[1], &hz))) {
+        printf("Usage: lora_freq <mhz>|off   receive on another frequency until 'off' or a config reload;\n"
+               "       nothing is transmitted meanwhile (P2P retransmits are dropped)\n");
+        return 1;
+    }
+    if (!lora_model_request_freq_override(hz)) {
+        printf("Refused: radio not active, RF diagnostic running or frequency outside %lu..%lu MHz.\n",
+               (unsigned long)(LORA_DIAG_FREQ_MIN_HZ / 1000000UL), (unsigned long)(LORA_DIAG_FREQ_MAX_HZ / 1000000UL));
+        return 1;
+    }
+    printf(hz ? "RX frequency override requested.\n" : "Back to the configured frequency requested.\n");
+    return 0;
+}
+
+static void register_lora_rf_diag(void) {
+    const esp_console_cmd_t rssi_cmd = {
+        .command = "lora_rssi",
+        .help    = "Measure the RSSI on the current RX channel (min/avg/max in the log)",
+        .hint    = "[samples]",
+        .func    = &cmd_lora_rssi,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&rssi_cmd));
+    const esp_console_cmd_t scan_cmd = {
+        .command = "lora_scan",
+        .help    = "Step the receiver over a frequency range and log the RSSI per step",
+        .hint    = "<start_mhz> <stop_mhz> <step_khz> [samples]",
+        .func    = &cmd_lora_scan,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&scan_cmd));
+    const esp_console_cmd_t freq_cmd = {
+        .command = "lora_freq",
+        .help    = "Temporarily receive on another frequency (TX suppressed), 'off' = configured channel",
+        .hint    = "<mhz>|off",
+        .func    = &cmd_lora_freq,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&freq_cmd));
+}
+
 /* ── Console REPL Lifecycle ────────────────────────────────────────────── */
 
 int indicator_cmd_init(void) {
@@ -346,6 +436,7 @@ int indicator_cmd_init(void) {
     register_alarm_mute();
     register_alarm_ack();
     register_lcd_diag();
+    register_lora_rf_diag();
 
     /* 4. Start UART REPL Driver */
     esp_console_dev_uart_config_t hw_config = ESP_CONSOLE_DEV_UART_CONFIG_DEFAULT();
