@@ -85,7 +85,7 @@ Keep these documents in sync when changing architecture, protocol or JSON schema
 * Archive writes go through `data_storage` → `archive_store` (segmented binary files). When LittleFS is unavailable records are queued in RAM and written later in small portions; never block on SPI when the card is removed, never block the UART loop with long flushes.
 * RP2040 console output goes through `LogSerial` (non-blocking); never use `Serial.print*` directly (a terminal that stops reading would stall both cores).
 * There is no hardware RTC. Archive writes and time-dependent logic require a synchronized or recovered time (`data_storage_is_time_valid()` on the RP2040, `alarm_time_is_valid()` on the ESP32). Never work with the epoch start time after a reboot.
-* RP2040 RAM is limited (~150 KB of 264 KB statically used). Parse SD JSON with ArduinoJson **filters** and small documents; avoid large heap allocations and new big static tables.
+* RP2040 RAM is limited (~160 KB of 256 KB statically used, ~80 KB heap free at runtime). Parse SD JSON with ArduinoJson **filters** where only parts are needed; full parses use the temporary `SD_JSON_PARSE_DOC` heap buffer (`rp2040/src/sd_json.hpp`), freed after loading. Avoid permanent large heap allocations and new big static tables.
 
 ### LoRa & mesh
 * No blind retransmits: nodes without valid keys never retransmit unparsed frames.

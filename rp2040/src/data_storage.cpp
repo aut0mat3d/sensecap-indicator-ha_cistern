@@ -13,6 +13,7 @@
 #include "archive_store.hpp"
 #include "debug_log.hpp"
 #include "virtual_decoder.hpp"
+#include "sd_json.hpp"
 #include <ArduinoJson.h>
 #include <string.h>
 #include <strings.h>
@@ -283,7 +284,7 @@ static void register_device_archive(SdFat32* sd, JsonObjectConst device, const c
         return;
     }
 
-    DynamicJsonDocument decoder_doc(2048);
+    DynamicJsonDocument decoder_doc(SD_JSON_PARSE_DOC);   /* temporary, filtered (unit fields only) */
     bool has_decoder = load_decoder_doc(sd, decoder, decoder_doc);
 
     for (JsonPairConst entry : archive) {
@@ -407,7 +408,7 @@ bool data_storage_load_devices(SdFat32* sd) {
                 continue;
             }
 
-            DynamicJsonDocument doc(3072);
+            DynamicJsonDocument doc(SD_JSON_PARSE_DOC);   /* temporary, filtered (archive fields only) */
             DeserializationError err = deserializeJson(doc, file, DeserializationOption::Filter(filter));
             file.close();
             if (err) {

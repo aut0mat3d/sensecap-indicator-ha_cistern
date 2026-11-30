@@ -12,6 +12,7 @@
 #include <math.h>
 #include <time.h>
 #include "units.h"
+#include "sd_json.hpp"
 
 // Generic device offset table in RAM (preserves lora_device_config_t binary layout)
 typedef struct {
@@ -271,16 +272,17 @@ static int8_t lorasensors_get_or_load_decoder(SdFat32 &sd, const char* decoder_n
         return -1;
     }
 
-    static StaticJsonDocument<3072> doc;
-    doc.clear();
+    /* Temporary heap buffer, freed on return (see sd_json.hpp); decoder files grow with registers */
+    DynamicJsonDocument doc(SD_JSON_PARSE_DOC);
     DeserializationError err = deserializeJson(doc, file);
     file.close();
 
     if (err) {
-        LogSerial.printf("RP2040 Error: Failed to parse '/decoder/%s.json' (%s)\r\n",
-                      decoder_name, err.c_str());
+        LogSerial.printf("RP2040 Error: Failed to parse '/decoder/%s.json' (%s, free heap %d B)\r\n",
+                      decoder_name, err.c_str(), rp2040.getFreeHeap());
         return -1;
     }
+    sd_json_report_usage("decoder", decoder_name, doc);
 
     lora_decoder_t &dec = g_decoders[g_decoder_count];
     memset(&dec, 0, sizeof(lora_decoder_t));
@@ -756,11 +758,12 @@ bool lorasensors_load_all(SdFat32 &sd) {
         entry.getName(filename, sizeof(filename));
 
         if (!entry.isDir() && strstr(filename, ".json") != NULL) {
-            static StaticJsonDocument<4096> doc;
-            doc.clear();
+            /* Temporary heap buffer per file, freed after it (see sd_json.hpp) */
+            DynamicJsonDocument doc(SD_JSON_PARSE_DOC);
             DeserializationError err = deserializeJson(doc, entry);
 
             if (!err) {
+                sd_json_report_usage("device", filename, doc);
                 bool enabled = doc["enabled"] | false;
                 if (enabled) {
                     uint32_t parsed_addr = parse_hex_u32(doc["dev_addr"] | "");
@@ -1579,7 +1582,7 @@ bool lorasensors_save_offset_to_sd(SdFat32 &sd, uint32_t dev_addr, const char *k
     }
 
     char target_path[128] = {0};
-    DynamicJsonDocument doc(4096);
+    DynamicJsonDocument doc(SD_JSON_PARSE_DOC);
     bool found_and_parsed = false;
 
     File32 entry;
@@ -1699,7 +1702,7 @@ bool lorasensors_save_threshold_to_sd(SdFat32 &sd, uint32_t dev_addr, const char
     }
 
     char target_path[128] = {0};
-    DynamicJsonDocument doc(4096);
+    DynamicJsonDocument doc(SD_JSON_PARSE_DOC);
     bool found_and_parsed = false;
 
     File32 entry;

@@ -329,8 +329,7 @@ coupled ranges; battery page unchanged incl. cursor.
 * Collapsible list scroll range.
 * CSV export of the archive; NTTW aggregation (weeks / months / years retention is parsed but not aggregated).
 * JSON-generated pages from `/gui/pages/*.json`.
-* `lorasensors.cpp` device JSON doc is 4 KB, `Wasser_Hochbehaelter.json` uses ~3 KB (headroom shrinks
-  with every new block, e.g. `archive.flowrate`).
+* JSON parse buffer raised to 8 KB (temporary heap, `SD_JSON_PARSE_DOC`, 2026-11-30, built, flashed together with the next ESP32 build): check the `JSON uses N of 8192 B` lines after the first boot.
 * Python theme color tool (low priority).
 * Idea (user, 2026-11-30), separate project: headless node on a Raspberry Pi Pico + SX1262 dev board
   (Berrybase). Start: independent reference receiver next to the Indicator (RSSI on 868.3 MHz + frames,

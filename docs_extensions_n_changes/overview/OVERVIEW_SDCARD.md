@@ -137,7 +137,7 @@ Current limits of the engine (until the NTTW rework):
 * Grid: values are stored on a wall-clock grid of `min(expected interval, 300 s)`. Each grid bucket gets a flag: `0` real sample, `2` hold (no new sample, but the next packet is not overdue yet: covers intervals longer than the grid and the asynchronous sensor clock), `1` substitute (packet overdue).
 * Quality model for hours, days and multi-hour chart buckets: coverage = (real + hold buckets) / expected buckets. Coverage ≥ `solid_pct` → regular value; ≥ `min_pct` → value flagged ESTIMATED (50 % opacity); below → gap. Substitutes never count as coverage; with `use_estimated` they enter the average. A day sums the coverage of its hours.
 * Substitute values: after a missed packet the last value is held without the ESTIMATED flag until `interval_sec + tolerance_sec + 6 s` has passed. After that, up to `max_estimated_count` buckets are written with the ESTIMATED flag, then nothing (chart gap). After a reboot no substitutes are written until the first real packet arrives.
-* The RP2040 parses each device JSON into a 4 KB document (`lorasensors.cpp`); keep device files below roughly 3 KB of JSON content.
+* The RP2040 parses each decoder and device JSON into a temporary 8 KB heap document (`SD_JSON_PARSE_DOC`, `rp2040/src/sd_json.hpp`), freed after loading; a device and its decoder can be alive together (16 KB peak). Each load logs `RP2040: device|decoder '<name>' JSON uses N of 8192 B (x %)` and warns from 75 %. The buffer holds the parsed tree, not the text: indentation is free, keys and strings count.
 
 ## LittleFS layout (partition 2)
 
