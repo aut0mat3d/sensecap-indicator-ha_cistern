@@ -197,6 +197,22 @@ Sensor downlink / parametrization:
     DeviceTimeReq (DeviceTimeAns, GPS epoch) would give the sensor a correct clock (its data storage /
     `20CE` history retransmission uses it).
 
+History (user notes `~/Zisterne/Zisterne_sw_roadmap.odt`, Gemini era): "FPort 13" was taken for the
+Milesight D2D mode; the downlink `FF 84 00` (d2d_enable = 0, port 85, RX1 at 1000 ms) was sent to make the
+sensor "switch to port 85" – which it always used (the misparse hid it). User memory: the factory sensor
+sent device info + level / battery on another port after a reboot and only those were received; after an
+OTA change it always used one port. Which change did that is unknown (D2D off, channel mode, ...).
+`timing_mode: rx1_exact` in the reaction expresses the user's intent (exact RX1, no random, no claim).
+User decisions 2026-11-30: a downlink is sent by the node where the user triggers it (e.g. "change report
+interval" in the GUI → waits for the next uplink of that sensor → RX1); other nodes are not involved.
+Wanted functions: read sensor details (`FF28FF` report status), set the report interval (`FF03`) from
+the GUI. First real test: change the interval (e.g. 300 → 600 s → back) and watch the uplink period.
+Deployment order for the FOpts fix: the old JSON keeps working with fixed firmware (its fport 13 rule
+simply never matches again), but P2P frames of not yet updated nodes still carry "fport 13" + `0x55` +
+TLV, which needs that rule. So: firmware on all nodes first, JSON cleanup (drop `fport_config`, new
+reaction schema) afterwards. Nobody may answer DeviceTimeReq before all nodes parse FOpts (the sensor
+would stop sending it and old parsers would misread every frame).
+
 P2P (besides the known missing coordination):
 11. No protocol version field; mesh AES-CTR nonce = (DevAddr, FCnt16) repeats after the 16-bit wrap;
     no authentication (CTR without MAC). For the new frame types: version, 32-bit FCnt, short MAC.
