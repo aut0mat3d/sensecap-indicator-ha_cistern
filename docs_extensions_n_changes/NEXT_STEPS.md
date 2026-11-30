@@ -68,21 +68,53 @@ Findings 2026-11-29 evening (listener = user node, firmware beta2 + RF diagnosti
 
 * Archive history (RP2040 `arc_dump depth raw 240`, 20.11. 20:30 – 29.11. 23:35, 2631 buckets: 2262
   REAL, 77 ESTIMATED, 3 HOLD, 289 without record; long blocks = device off / reboots / flashing):
-  short outages last 4–11 buckets (20–55 min), start uniformly over the minute of the hour (not tied
-  to the hourly SNTP), almost only between 08 and 23 h (one at 05:05), and became much more frequent:
-  about 1/day on 21.–26.11., then 6 (27.), 5 (28.), 9 (29.).
+  short outages last 4–11 buckets (20–55 min), start uniformly over the minute of the hour, almost only
+  between 08 and 23 h (one at 05:05), and became much more frequent: about 1/day on 21.–26.11., then
+  6 (27.), 5 (28.), 9 (29.). **But they end at a fixed minute of the hour per boot** (first REAL bucket
+  after the outage): `:00` on 21.–26.11. (8 of 8 multi-bucket outages), `:30` on 27.11. morning, `:20`
+  from 27.11. noon to 28.11. (11 of 11), `:35` / `:20` on 29.11. SNTP resyncs every 3600 s after boot
+  (`CONFIG_LWIP_SNTP_UPDATE_DELAY`) and each sync sends the P2P time broadcast → the outage ends with
+  the first sensor frame after the node's **own hourly TX**. Single-bucket losses do not follow this.
 
 * User notes 2026-11-29 23:53: long blocks without records = no power. The node stood alternately at
   the window and next to the TV (times not noted), so reception conditions changed. Suspect TV /
-  soundbar (outages 08–23 h); **TV surely off from ~01:45 on 30.11.** → compare noise / outages before
-  and after. Father's node sits on a DC UPS; user checks there on 30.11. for gaps / manipulation.
+  soundbar (outages 08–23 h); TV and satellite receiver were switched off at **00:46 on 30.11.**
+  (correction of the user, 30.11. morning). Father's node sits on a DC UPS; user checks there on 30.11.
   A stuck TX of the father's node cannot explain −74 dBm here (its frames arrive at about −97 dBm).
 
-Fix candidates, to be decided after the measurement: retransmit suppression (cancel the queued own
-retransmit when the same FCnt arrives via P2P), no TX start while a preamble / header is being received,
-recovery of a deaf radio (no IRQ for 2 periods + high RSSI → re-init RX).
+Findings night 2026-11-29 23:43 → 2026-11-30 09:34 (node at its normal place, direct reception all night):
+* FCnt 24012..24130: 118 of 119 received (all directly), 1 missing (24071, 04:38:39).
+* **Second desense episode** 04:35:38 – 04:42:54 (435 s), after the TV was off: RSSI constant −75..−73 dBm
+  (floor −99), chip mode RX, sync 0x3444, device errors 0, nss / busy errors 0, loop timing normal, no
+  touch reset. Onset without any event (last own TX 2 min before). The expected sensor frame produced a
+  **preamble IRQ but no header** (sensor −91 dBm vs. −74 dBm = −17 dB SNR, below the SF10 limit): the
+  receiver is on frequency but its noise floor is 25 dB up. Ended **within 3 s of the node's own TX**
+  (time broadcast after the hourly SNTP at 04:42:52); WiFi pings during the episode did not end it.
+  The 22:49 episode of 29.11. had the same signature (no own TX for 16 min, preambles without header)
+  and ended with the reboot. Together with the archive end minutes: the state persists until the radio
+  goes through standby → TX → RX again. A node without direct reception transmits only once per hour
+  (nothing to retransmit), which explains outages of 20–55 min ending at the boot minute.
+  Open: internal (AGC / LNA / PLL state; `lora_model_restore_rx` uses `Radio.RxBoosted`) or an external
+  carrier ending by chance? A plain RX restart while the state holds decides it.
+* The other 3 s "episodes" (−81..−88 dBm, one sample) are RSSI samples taken during a frame; harmless.
+* P2P from the father's node: −98 dBm, SNR median −11, min −14 dB (SF10 limit −15 dB). Heard in 54 of
+  114 cycles; **every** cycle without it overlaps our own retransmit (28 aborted after its preamble,
+  32 while we were sending). The P2P link itself did not lose a frame when we were silent, but its SNR
+  margin is only 1–4 dB.
+* Clock offset father's node − this node: −3 s (median).
 
----|---|
+Fix candidates (discuss with the user before implementing):
+1. Desense recovery: RSSI ≥ 15 dB above the floor for ≥ 2 consecutive samples without RX activity →
+   `Radio.Standby()` + `lora_model_restore_rx()`, escalating to re-tune / image calibration; log which
+   step cleared it (also settles internal vs. external).
+2. Retransmit coordination (CLAIM concept of the user): random time, LBT, short announcement with the
+   FCnt, others stay silent; at least: cancel the queued own retransmit when the same FCnt arrives via
+   P2P, and no TX start while a preamble / header is being received.
+
+### Verification of the 2026-11-19 fixes
+
+| Observation | Meaning / next action |
+|---|---|
 | `RX watchdog ... chip mode 2` right after `Enqueued Standalone P2P Time Broadcast` | Expected on firmware without the RNG fix; must disappear after flashing it. |
 | Any other `TX watchdog` / `RX watchdog` | A further radio stall path exists; look at the 50 lines before it. |
 | `touch read errors N` > 0 | I2C read errors happen; each would have been a ghost press before the fix. |
