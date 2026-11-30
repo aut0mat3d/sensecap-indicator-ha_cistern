@@ -121,6 +121,10 @@ static volatile uint32_t s_pending_time_bcast_utc = 0;
  * Written by the LoRa task only. */
 #define LORA_RF_DIAG_PERIOD_MS   30000
 #define LORA_RF_SPIKE_DB         10     /* noise sample this far above the floor is logged at once */
+#define LORA_RF_FLOOR_INIT_SAMPLES 10   /* start-up floor = minimum of the first samples (30 s) */
+/* A level that stays above the floor this long is taken as the new environment (other site,
+ * permanent interferer): the floor is re-learned instead of reporting one endless episode */
+#define LORA_RF_FLOOR_RELEARN_MS (30UL * 60UL * 1000UL)
 
 static struct {
     uint32_t irq_preamble, irq_hdr_ok, irq_hdr_err, irq_crc_err, irq_rx_done, irq_timeout;
@@ -130,11 +134,38 @@ static struct {
     uint16_t noise_n;
     uint32_t loop_gap_max_us, loop_max_us;
 } s_rfd;
-static float s_noise_floor_ema = 0.0f;   /* slow floor estimate for the spike detection (0 = none yet) */
+/* Dynamic noise floor of this site: minimum of the first samples, then a slow average of all samples
+ * below floor + LORA_RF_SPIKE_DB (frames on air excluded). 0 = not learned yet. */
+static float    s_noise_floor_ema = 0.0f;
+static uint8_t  s_floor_init_n = 0;
+static int16_t  s_floor_init_min = 0;
 /* Noise episode: consecutive samples >= floor + LORA_RF_SPIKE_DB, logged at start and end */
 static bool     s_noise_ep_active = false;
 static uint32_t s_noise_ep_start_ms = 0;
 static int16_t  s_noise_ep_max = -200;
+
+/* Reception in progress: from a preamble / valid header until RxDone, a header / CRC error, a timeout
+ * or the longest possible frame time. Fed by the IRQ poll; noise samples taken meanwhile measure a
+ * frame, not the channel. */
+static bool     s_rx_busy = false;
+static uint32_t s_rx_busy_since_ms = 0;
+
+/* ── Desensitized receiver workaround ──────────────────────────────────────
+ * Observed 2026-11-29 / 30 on the user's node: the RSSI suddenly stays ~25 dB above the floor
+ * (−74 vs. −99 dBm) for minutes, preambles are detected but no header decodes, chip mode RX, no
+ * device error. It ended only with the node's own TX (chip falls back to STDBY_RC, oscillator
+ * restart) or a reboot. This is a workaround, not a fix: it detects the state and walks through
+ * increasingly deep restarts, logging which step cleared it (that also tells where the fault sits).
+ * Set to 0 to remove it once the root cause is fixed. */
+#ifndef LORA_DESENSE_WORKAROUND
+#define LORA_DESENSE_WORKAROUND 1
+#endif
+#if LORA_DESENSE_WORKAROUND
+#define LORA_DESENSE_STEPS 4
+/* Since boot: how often each step cleared the state, and ladders that cleared nothing */
+static uint32_t s_ds_cleared[LORA_DESENSE_STEPS];
+static uint32_t s_ds_failed = 0;
+#endif
 
 /* SX1262 health: device errors (PLL lock, XOSC/TCXO start, calibrations; read and cleared) and
  * the chip status. A radio that reports RX mode but has lost its PLL / TCXO receives nothing. */
@@ -153,15 +184,34 @@ static void rf_diag_reset(void) {
     s_rfd.noise_max = -200;
 }
 
-static void rf_diag_noise_sample(int16_t rssi) {
+static bool noise_floor_learned(void) {
+    return s_floor_init_n >= LORA_RF_FLOOR_INIT_SAMPLES;
+}
+
+/* Longest frame the configured modem can receive: 300 symbols cover 255 bytes incl. preamble and
+ * header at SF12 with low data rate optimization (SF10 / BW125: 2.5 s) */
+static uint32_t lora_max_frame_ms(void) {
+    uint32_t bw_khz = g_rf_cfg.rf_bandwidth_khz ? g_rf_cfg.rf_bandwidth_khz : 125;
+    uint32_t sf = g_rf_cfg.rf_spreading_factor ? g_rf_cfg.rf_spreading_factor : 12;
+    return 300UL * (1UL << sf) / bw_khz;
+}
+
+/* rx_busy: a frame is on air, the sample only counts for the min / avg / max statistics */
+static void rf_diag_noise_sample(int16_t rssi, bool rx_busy) {
     if (s_rfd.noise_n == 0 || rssi < s_rfd.noise_min) s_rfd.noise_min = rssi;
     if (s_rfd.noise_n == 0 || rssi > s_rfd.noise_max) s_rfd.noise_max = rssi;
     s_rfd.noise_sum += rssi;
     s_rfd.noise_n++;
+    if (rx_busy) return;
 
     uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
-    if (s_noise_floor_ema == 0.0f) {
-        s_noise_floor_ema = (float)rssi;
+    if (!noise_floor_learned()) {
+        if (s_floor_init_n == 0 || rssi < s_floor_init_min) s_floor_init_min = rssi;
+        if (++s_floor_init_n == LORA_RF_FLOOR_INIT_SAMPLES) {
+            s_noise_floor_ema = (float)s_floor_init_min;
+            ESP_LOGI("lora_rf", "[RF] noise floor learned: %d dBm (minimum of %u samples)",
+                     s_floor_init_min, (unsigned)LORA_RF_FLOOR_INIT_SAMPLES);
+        }
     } else if ((float)rssi >= s_noise_floor_ema + LORA_RF_SPIKE_DB) {
         /* Not folded into the floor: a strong or lasting interferer must not lift it */
         if (!s_noise_ep_active) {
@@ -173,8 +223,14 @@ static void rf_diag_noise_sample(int16_t rssi) {
             rf_diag_read_health(&errors, &mode, &cmd);
             ESP_LOGW("lora_rf", "[RF] noise episode start: %d dBm (floor %.0f dBm) | device errors 0x%04X, "
                      "chip mode %u, cmd status %u", rssi, s_noise_floor_ema, errors, mode, cmd);
-        } else if (rssi > s_noise_ep_max) {
-            s_noise_ep_max = rssi;
+        } else {
+            if (rssi > s_noise_ep_max) s_noise_ep_max = rssi;
+            if (now_ms - s_noise_ep_start_ms >= LORA_RF_FLOOR_RELEARN_MS) {
+                ESP_LOGW("lora_rf", "[RF] noise floor re-learned: %d dBm (was %.0f dBm, level held %lu min)",
+                         rssi, s_noise_floor_ema, (unsigned long)((now_ms - s_noise_ep_start_ms) / 60000));
+                s_noise_floor_ema = (float)rssi;
+                s_noise_ep_active = false;
+            }
         }
     } else {
         if (s_noise_ep_active) {
@@ -200,12 +256,19 @@ static void rf_diag_report(bool radio_idle) {
         rf_diag_read_health(&errors, &mode, &cmd);
     }
 
+    char ds[64] = "";
+#if LORA_DESENSE_WORKAROUND
+    snprintf(ds, sizeof(ds), " | desense cleared %lu/%lu/%lu/%lu, failed %lu",
+             (unsigned long)s_ds_cleared[0], (unsigned long)s_ds_cleared[1],
+             (unsigned long)s_ds_cleared[2], (unsigned long)s_ds_cleared[3], (unsigned long)s_ds_failed);
+#endif
+
     int avg = s_rfd.noise_n ? (int)(s_rfd.noise_sum / s_rfd.noise_n) : 0;
     ESP_LOGI("lora_rf",
              "[RF] 30s: irq preamble %lu, hdr ok %lu, hdr err %lu, crc err %lu, rx done %lu, timeout %lu | "
              "p2p %lu, dup %lu, direct %lu, unknown %lu | tx %lu | noise %d/%d/%d dBm (floor %.0f) | "
              "loop gap max %lu ms, loop max %lu ms | nss err %lu, busy err %lu, busy max %lu ms | "
-             "sync 0x%02X%02X, errors 0x%04X, mode %u, cmd %u | recoveries %lu%s",
+             "sync 0x%02X%02X, errors 0x%04X, mode %u, cmd %u | recoveries %lu%s%s",
              (unsigned long)s_rfd.irq_preamble, (unsigned long)s_rfd.irq_hdr_ok, (unsigned long)s_rfd.irq_hdr_err,
              (unsigned long)s_rfd.irq_crc_err, (unsigned long)s_rfd.irq_rx_done, (unsigned long)s_rfd.irq_timeout,
              (unsigned long)s_rfd.p2p, (unsigned long)s_rfd.dup, (unsigned long)s_rfd.direct,
@@ -213,7 +276,7 @@ static void rf_diag_report(bool radio_idle) {
              s_rfd.noise_n ? s_rfd.noise_min : 0, avg, s_rfd.noise_n ? s_rfd.noise_max : 0, s_noise_floor_ema,
              (unsigned long)(s_rfd.loop_gap_max_us / 1000), (unsigned long)(s_rfd.loop_max_us / 1000),
              (unsigned long)nss_err, (unsigned long)busy_err, (unsigned long)(busy_max_us / 1000),
-             sync[0], sync[1], errors, mode, cmd, (unsigned long)s_radio_recover_count,
+             sync[0], sync[1], errors, mode, cmd, (unsigned long)s_radio_recover_count, ds,
              s_noise_ep_active ? " | NOISE EPISODE ACTIVE" : "");
     rf_diag_reset();
 }
@@ -371,6 +434,162 @@ static void rf_diag_step(uint32_t now_ms) {
     diag_sample_start();
     s_diag_settle_until = now_ms + 5;
 }
+
+/* ── Desensitized receiver workaround: detection and restart ladder ─────── */
+
+#if LORA_DESENSE_WORKAROUND
+/* A queued frame becomes due within the given time (a downlink must never wait for the ladder) */
+static bool tx_due_within(uint32_t now_ms, uint32_t window_ms, bool downlink_only) {
+    for (size_t i = 0; i < MAX_TX_QUEUE_SIZE; i++) {
+        if (!g_tx_queue[i].valid) continue;
+        if (downlink_only && g_tx_queue[i].msg_type != TX_TYPE_LORAWAN_DOWNLINK) continue;
+        if ((int32_t)(g_tx_queue[i].target_timestamp_ms - now_ms) < (int32_t)window_ms) return true;
+    }
+    return false;
+}
+
+#define LORA_DESENSE_DB            15     /* sample this far above the floor counts as desensitized */
+#define LORA_DESENSE_SAMPLES        3      /* consecutive 3 s samples without a frame on air */
+#define LORA_DESENSE_SETTLE_MS      20     /* after a step: oscillator start (TCXO delay 7.8 ms) + PLL lock */
+#define LORA_DESENSE_PROBE_N        10     /* RSSI reads per step, one per loop cycle (~100 ms) */
+#define LORA_DESENSE_TX_GUARD_MS    1000   /* no ladder start while a frame is due this soon */
+#define LORA_DESENSE_BACKOFF_MIN_MS 60000UL
+#define LORA_DESENSE_BACKOFF_MAX_MS (30UL * 60UL * 1000UL)
+
+static const char *const k_ds_step_name[LORA_DESENSE_STEPS] = {
+    "rx restart",                         /* SetRx again, as after every received frame */
+    "standby xosc + rx config",           /* RF front end / PLL off, oscillator keeps running */
+    "standby rc + rx config",             /* oscillator (and its DIO3 supply) restarted, as after a TX */
+    "calibration + rx config",            /* all calibrations incl. image rejection for the band */
+};
+
+static uint8_t  s_ds_count = 0;                 /* consecutive desensitized samples */
+static int8_t   s_ds_step = -1;                 /* running ladder step, -1 = idle */
+static uint32_t s_ds_settle_until = 0;
+static uint8_t  s_ds_n = 0;
+static int32_t  s_ds_sum = 0;
+static int16_t  s_ds_max = -200;
+static int16_t  s_ds_level = 0;                 /* sample that triggered the ladder */
+static uint32_t s_ds_next_allowed_ms = 0;
+static uint32_t s_ds_backoff_ms = LORA_DESENSE_BACKOFF_MIN_MS;
+
+static bool desense_active(void) {
+    return s_ds_step >= 0;
+}
+
+/* Fed with every 3 s sample taken in RX on the configured channel */
+static void desense_sample(int16_t rssi, bool rx_busy) {
+    if (rx_busy || !noise_floor_learned()) return;
+    if ((float)rssi >= s_noise_floor_ema + LORA_DESENSE_DB) {
+        if (s_ds_count < 255) s_ds_count++;
+        s_ds_level = rssi;
+    } else {
+        s_ds_count = 0;
+    }
+}
+
+static void desense_apply_step(int8_t step, uint32_t now_ms) {
+    SX126xClearIrqStatus(0xFFFF);
+    switch (step) {
+    case 0:
+        Radio.RxBoosted(0);
+        break;
+    case 1:
+        lora_model_restore_rx();   /* SetRxConfig starts with RadioStandby() = STDBY_XOSC */
+        break;
+    case 2:
+        SX126xSetStandby(STDBY_RC);
+        lora_model_restore_rx();
+        break;
+    default: {
+        SX126xSetStandby(STDBY_RC);
+        CalibrationParams_t cal;
+        cal.Value = 0x7F;                           /* RC64k, RC13M, PLL, ADC, image (902-928 MHz) */
+        SX126xCalibrate(cal);
+        SX126xCalibrateImage(rx_channel_hz());      /* image rejection for the band in use */
+        Radio.SetChannel(rx_channel_hz());
+        lora_model_restore_rx();
+        break;
+    }
+    }
+    s_ds_settle_until = now_ms + LORA_DESENSE_SETTLE_MS;
+    s_ds_n = 0;
+    s_ds_sum = 0;
+    s_ds_max = -200;
+}
+
+static void desense_end(void) {
+    s_ds_step = -1;
+    s_ds_count = 0;
+}
+
+/* One step per loop cycle; radio accesses only while no TX runs and no frame is being received */
+static void desense_poll(uint32_t now_ms) {
+    if (!desense_active()) {
+        if (s_ds_count < LORA_DESENSE_SAMPLES) return;
+        if ((int32_t)(now_ms - s_ds_next_allowed_ms) < 0) return;
+        if (g_tx_in_progress || s_rx_busy || diag_busy() || s_freq_override_hz != 0 ||
+            tx_due_within(now_ms, LORA_DESENSE_TX_GUARD_MS, false)) return;
+
+        /* State of the chip before touching it: register corruption would point to the driver */
+        uint8_t rx_gain = SX126xReadRegister(REG_RX_GAIN);
+        uint8_t xta = SX126xReadRegister(REG_XTA_TRIM);
+        uint8_t xtb = SX126xReadRegister(REG_XTB_TRIM);
+        uint16_t errors;
+        uint8_t mode, cmd;
+        rf_diag_read_health(&errors, &mode, &cmd);
+        ESP_LOGW("lora_rf", "[RF] desense: %d dBm for %u samples (floor %.0f dBm) | rx gain 0x%02X, "
+                 "xta 0x%02X, xtb 0x%02X, device errors 0x%04X, chip mode %u, cmd %u | starting restart ladder",
+                 s_ds_level, (unsigned)s_ds_count, s_noise_floor_ema, rx_gain, xta, xtb, errors, mode, cmd);
+        s_ds_step = 0;
+        desense_apply_step(s_ds_step, now_ms);
+        return;
+    }
+
+    /* A reception or a due downlink has priority; a TX restarts the radio anyway */
+    if (g_tx_in_progress || s_rx_busy || tx_due_within(now_ms, 0, true)) {
+        ESP_LOGW("lora_rf", "[RF] desense ladder interrupted at step %d (%s)", s_ds_step + 1,
+                 s_rx_busy ? "reception" : "transmission due");
+        desense_end();
+        return;
+    }
+    if ((int32_t)(now_ms - s_ds_settle_until) < 0) return;
+
+    int16_t rssi = Radio.Rssi(MODEM_LORA);
+    s_ds_sum += rssi;
+    if (rssi > s_ds_max) s_ds_max = rssi;
+    if (++s_ds_n < LORA_DESENSE_PROBE_N) return;
+
+    long avg = (long)(s_ds_sum / s_ds_n);
+    bool cleared = (float)s_ds_max < s_noise_floor_ema + LORA_RF_SPIKE_DB;
+    ESP_LOGW("lora_rf", "[RF] desense step %d (%s): avg %ld, max %d dBm -> %s", s_ds_step + 1,
+             k_ds_step_name[s_ds_step], avg, s_ds_max, cleared ? "CLEARED" : "still high");
+    if (cleared) {
+        s_ds_cleared[s_ds_step]++;
+        s_ds_backoff_ms = LORA_DESENSE_BACKOFF_MIN_MS;
+        s_ds_next_allowed_ms = now_ms;
+        desense_end();
+        return;
+    }
+    if (s_ds_step + 1 < LORA_DESENSE_STEPS) {
+        s_ds_step++;
+        desense_apply_step(s_ds_step, now_ms);
+        return;
+    }
+    /* Nothing helped: a real carrier on the channel, or a state no restart reaches */
+    s_ds_failed++;
+    ESP_LOGW("lora_rf", "[RF] desense not cleared by any step, next attempt in %lu s",
+             (unsigned long)(s_ds_backoff_ms / 1000));
+    s_ds_next_allowed_ms = now_ms + s_ds_backoff_ms;
+    s_ds_backoff_ms = (s_ds_backoff_ms * 2 > LORA_DESENSE_BACKOFF_MAX_MS) ? LORA_DESENSE_BACKOFF_MAX_MS
+                                                                          : s_ds_backoff_ms * 2;
+    desense_end();
+}
+#else
+static inline bool desense_active(void) { return false; }
+static inline void desense_sample(int16_t rssi, bool rx_busy) { (void)rssi; (void)rx_busy; }
+static inline void desense_poll(uint32_t now_ms) { (void)now_ms; }
+#endif
 
 static void lora_model_task(void *pvParameters) {
     int64_t last_start_us = 0;
@@ -1326,6 +1545,17 @@ void lora_model_update(void) {
                      (irq & 0x0002) ? 1 : 0   /* Bit 1: RX Done */
             );
         }
+        /* Reception in progress (set first: a short frame can start and end within one poll) */
+        if (irq & (IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID)) {
+            s_rx_busy = true;
+            s_rx_busy_since_ms = now_ms;
+        }
+        if (irq & (IRQ_RX_DONE | IRQ_HEADER_ERROR | IRQ_CRC_ERROR | IRQ_RX_TX_TIMEOUT)) {
+            s_rx_busy = false;
+        }
+        if (s_rx_busy && now_ms - s_rx_busy_since_ms > lora_max_frame_ms()) {
+            s_rx_busy = false;   /* preamble without a header ends without any IRQ */
+        }
         if (irq != 0 || IrqFired) {
             IrqFired = true;
             Radio.IrqProcess();
@@ -1362,8 +1592,11 @@ void lora_model_update(void) {
             enqueue_time_broadcast(pending_utc);
         }
 
+        /* Desensitized receiver: detection result of the 3 s samples, restart ladder */
+        desense_poll(now_ms);
+
         /* Console RF diagnostics: one radio access per cycle */
-        if (!g_tx_in_progress) {
+        if (!g_tx_in_progress && !desense_active()) {
             rf_diag_step(now_ms);
         }
 
@@ -1378,8 +1611,9 @@ void lora_model_update(void) {
             }
         }
 
-        /* Process TX Queue if no transmission is active */
-        if (!g_tx_in_progress) {
+        /* Process TX Queue if no transmission is active (a running desense ladder yields to a due
+         * downlink inside desense_poll; other frames wait the few hundred ms it takes) */
+        if (!g_tx_in_progress && !desense_active()) {
             int selected_idx = -1;
 
             // Priority 1: Check for time-critical LoRaWAN Downlinks (RX1 slot)
@@ -1420,6 +1654,7 @@ void lora_model_update(void) {
 
                 g_tx_in_progress = true;
                 s_tx_start_ms = now_ms;
+                s_rx_busy = false;   /* a TX ends any reception */
                 s_rfd.tx++;
 
                 uint8_t bw_idx = 0;
@@ -1461,8 +1696,10 @@ void lora_model_update(void) {
         if (now_ms - last_rssi_check >= 3000) {
             last_rssi_check = now_ms;
             s_last_noise_floor = Radio.Rssi(MODEM_LORA);
-            if (!g_tx_in_progress && s_diag_mode != RF_DIAG_SCAN && s_freq_override_hz == 0) {
-                rf_diag_noise_sample(s_last_noise_floor);
+            if (!g_tx_in_progress && s_diag_mode != RF_DIAG_SCAN && s_freq_override_hz == 0 &&
+                !desense_active()) {
+                rf_diag_noise_sample(s_last_noise_floor, s_rx_busy);
+                desense_sample(s_last_noise_floor, s_rx_busy);
             }
 
             struct view_data_lora_diag diag_evt = {

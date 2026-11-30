@@ -103,13 +103,42 @@ Findings night 2026-11-29 23:43 → 2026-11-30 09:34 (node at its normal place, 
   margin is only 1–4 dB.
 * Clock offset father's node − this node: −3 s (median).
 
-Fix candidates (discuss with the user before implementing):
-1. Desense recovery: RSSI ≥ 15 dB above the floor for ≥ 2 consecutive samples without RX activity →
-   `Radio.Standby()` + `lora_model_restore_rx()`, escalating to re-tune / image calibration; log which
-   step cleared it (also settles internal vs. external).
-2. Retransmit coordination (CLAIM concept of the user): random time, LBT, short announcement with the
-   FCnt, others stay silent; at least: cancel the queued own retransmit when the same FCnt arrives via
-   P2P, and no TX start while a preamble / header is being received.
+**Clock source suspect (2026-11-30):** `lora_model_apply_rf_config()` enables TCXO mode
+(`SX126xSetDio3AsTcxoCtrl(TCXO_CTRL_1_8V, 500)`, added with the fork in 9296aa5, 2026-10-06), while the
+Seeed driver (`RadioStandby`, upstream 2024: "xt_config 16, hw version 1.3 or above") trims the load caps of
+a **crystal** (XTA/XTB). In TCXO mode the SX1262 expects a clipped sine on XTA and forces XTA to 0x2F. The
+log confirms TCXO mode is active: `busy max 9 ms` only right after a TX (= 7.8 ms TCXO start delay on the
+STDBY_RC → RX transition), `errors 0x0020` (XOSC_START_ERR) after every boot. No fallback mode is set, so
+every TX ends in STDBY_RC = oscillator restart, which is exactly what ended the desense episode at 04:42:52.
+Hypothesis: crystal run in TCXO mode occasionally falls into a bad oscillation state (phase noise → raised
+in-band noise, −25 dB sensitivity) that lasts until the oscillator restarts. Not proven; the ladder below
+tests it (cleared only by step 3 = oscillator restart → supports it). Next: confirm crystal vs. TCXO on the
+board (schematic / photo), then a build without TCXO mode behind a define.
+
+**Desense workaround flashed on the user's node 2026-11-30 10:37** (`LORA_DESENSE_WORKAROUND`, see
+OVERVIEW_ESP32 RF diagnostics): restart ladder 1 RX restart → 2 STDBY_XOSC → 3 STDBY_RC (oscillator
+restart) → 4 calibration, each step logged; TCXO mode unchanged on purpose so the result stays clean.
+Check: `grep -h "desense" ~/sensecap_logs/esp32_*.log`. Afterwards: `RxBoosted` off as a separate
+experiment (costs ~3 dB; P2P margin from the father's node is only 1–4 dB).
+
+**Downlink to the sensor (user, 2026-11-30):** the reply with a parametrization must go out in an exact
+time frame after the sensor uplink: no CLAIM and no random time before it. Today a random CLAIM `0x01`
+30–700 ms is sent before each auto-reaction downlink (Gemini-era addition) → remove with the protocol work.
+Must stay extensible: other manufacturers may use other reply methods / windows (Milesight EM500-SWL
+reference: `~/Zisterne/milesight_decoders/SensorDecoders/em-series/em500-swl/`, manual
+`~/Zisterne/MIL_EM5-SL54846W_MAN-EN.pdf`; SX1262 datasheet `~/Zisterne/SX1262_datasheet.pdf`).
+
+Retransmit coordination (user design, discussed 2026-11-30, not implemented):
+1. pick a random slot (slot = one CLAIM on air + reception + evaluation, ~400 ms at SF10 / BW125);
+2. listen: no CLAIM of another node, no sensor frame, noise floor fits the site;
+3. send CLAIM (type, DevAddr, FCnt, sender id; new P2P type so old firmware ignores it);
+4. wait another random slot, check the floor again; 5. second CLAIM (the first may be lost or collided);
+6. send the P2P frame. A node hearing a foreign CLAIM for the same DevAddr / FCnt holds off and drops its
+retransmit only once the claimed frame arrived (sends itself after a timeout). Fair: A and B win alternately.
+Window: 2 CLAIMs + n retransmits must fit into the shortest sensor interval (today 1 min) minus overhead of
+simultaneous uplinks of further sensors; the current 1.5–2.8 s ("before packet 2": meaning unclear) can grow.
+Time broadcast: decouple from SNTP (3600 s from boot), place it into a free gap computed from the observed
+RX cycles of sensors and peers, skip it when a retransmit carried the UTC in the last hour, 3611 s fallback.
 
 ### Verification of the 2026-11-19 fixes
 
