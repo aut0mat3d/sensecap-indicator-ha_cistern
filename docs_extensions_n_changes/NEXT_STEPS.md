@@ -245,6 +245,15 @@ coupled ranges; battery page unchanged incl. cursor.
 * `lorasensors.cpp` device JSON doc is 4 KB, `Wasser_Hochbehaelter.json` uses ~3 KB (headroom shrinks
   with every new block, e.g. `archive.flowrate`).
 * Python theme color tool (low priority).
+* Idea (user, 2026-11-30), separate project: headless node on a Raspberry Pi Pico + SX1262 dev board
+  (Berrybase). Start: independent reference receiver next to the Indicator (RSSI on 868.3 MHz + frames,
+  logged by `sensecap_serial_logger.py`) to tell site noise from device faults. Final: knows n sensors
+  (compiled-in config, no SD), direct reception + P2P retransmit, MQTT to the broker, HA does the alarms.
+  Prerequisite: the P2P protocol (frame types, mesh AES, CLAIM slots) fully specified in
+  OVERVIEW_DATAFLOW, so a second implementation can follow the spec instead of this code. Check the
+  dev board's clock source (crystal / TCXO and its voltage) first – lesson of 2026-11-30.
+* SX1262 chip identity: the version string register (0x0320, used by RadioLib) tells SX1261 / SX1262 /
+  LLCC68 apart (LLCC68 lacks SF11 / SF12 at BW125) – useful once other hardware joins.
 
 ## 5. Working notes for a new session
 
