@@ -458,7 +458,7 @@ static bool tx_due_within(uint32_t now_ms, uint32_t window_ms, bool downlink_onl
 
 static const char *const k_ds_step_name[LORA_DESENSE_STEPS] = {
     "rx restart",                         /* SetRx again, as after every received frame */
-    "standby xosc + rx config",           /* RF front end / PLL off, oscillator keeps running */
+    "radio standby + rx config",          /* crystal: STDBY_XOSC, oscillator keeps running; TCXO: STDBY_RC */
     "standby rc + rx config",             /* oscillator (and its DIO3 supply) restarted, as after a TX */
     "calibration + rx config",            /* all calibrations incl. image rejection for the band */
 };
@@ -655,10 +655,10 @@ static void lora_model_apply_rf_config(void) {
 
     /* 3. Initialize Radio HW & Callbacks ONLY ONCE */
     if (!radio_hw_initialized) {
+        /* Radio.Init configures the clock source of the board (crystal or TCXO via DIO3,
+         * SX126X_BOARD_CLOCK in components/lora/sx126x-board.h) and DIO2 as RF switch control.
+         * Until 2026-11-30 TCXO mode (1.8 V) was forced here on every board. */
         Radio.Init(&RadioEvents);
-        
-        /* Activate TCXO power supply via DIO3 (1.8V, 5ms delay) */
-        SX126xSetDio3AsTcxoCtrl(TCXO_CTRL_1_8V, 500);
 
         /* Route DIO2 to control internal RF Switch (RX/TX antenna relay) */
         SX126xSetDio2AsRfSwitchCtrl(true);
@@ -709,7 +709,8 @@ static void lora_model_apply_rf_config(void) {
     /* 8. Enter Continuous RX Mode with Boosted LNA Gain */
     Radio.RxBoosted(0);
     g_radio_active = true;
-    ESP_LOGI(TAG, "SX1262 RF Switch & TCXO active! Listening in Boosted LNA LoRa P2P mode.");
+    ESP_LOGI(TAG, "SX1262 listening in boosted LNA LoRa P2P mode (clock: %s).",
+             SX126xBoardHasTcxo() ? "TCXO" : "crystal");
 }
 
 /* ── Hardware Payload Cryptography & MIC Calculation ────────────────────── */

@@ -110,10 +110,21 @@ a **crystal** (XTA/XTB). In TCXO mode the SX1262 expects a clipped sine on XTA a
 log confirms TCXO mode is active: `busy max 9 ms` only right after a TX (= 7.8 ms TCXO start delay on the
 STDBY_RC → RX transition), `errors 0x0020` (XOSC_START_ERR) after every boot. No fallback mode is set, so
 every TX ends in STDBY_RC = oscillator restart, which is exactly what ended the desense episode at 04:42:52.
-Hypothesis: crystal run in TCXO mode occasionally falls into a bad oscillation state (phase noise → raised
-in-band noise, −25 dB sensitivity) that lasts until the oscillator restarts. Not proven; the ladder below
-tests it (cleared only by step 3 = oscillator restart → supports it). Next: confirm crystal vs. TCXO on the
-board (schematic / photo), then a build without TCXO mode behind a define.
+**Resolved the same day:** Seeed upstream (SenseCAP_Indicator_ESP32 55d1df47 / 38854d0a, 2025-01) supports
+two board variants: PCA9535 IO11 pulled up = TCXO supplied by DIO3 at **2.4 V**, else crystal (trim 16).
+Our fork is based on the 2024 code without that detection, and 9296aa5 forced TCXO mode at **1.8 V**.
+The user's node reports `SX1262 clock: TCXO (auto: expander IO11 high in 5 of 5 reads)`: its TCXO was
+under-supplied (Meshtastic saw the same on the ThinkNode G3: a TCXO at too low a voltage oscillates
+unreliably / degrades sensitivity / loses PLL lock). Note: the TCA9535 driver starts with all pins as
+outputs (configuration shadow 0), so IO11 must be set to input before it is read. ESPHome documents the
+Indicator D1 as crystal (`tcxo_voltage: NONE`), so both variants are in the field.
+Fix flashed on the user's node 2026-11-30 11:04: `SX126X_BOARD_CLOCK` (AUTO / XTAL / TCXO) with voltage,
+wake-up and trim defines in `components/lora/sx126x-board.h`, the 1.8 V call in `lora_model.c` removed,
+`RadioStandby` uses STDBY_RC on TCXO boards (as upstream). The desense workaround stays active to count
+any remaining episodes. **The father's node needs this firmware too.**
+To watch: first hour after the fix showed floor ≈ −95 dBm and direct SNR +1 dB (night before: −99 dBm,
+median +4 dB; evening with TV: −97 dBm, +2/+3 dB) – compare over a full day before judging; an A/B of
+1.8 V vs. 2.4 V via `SX126X_BOARD_TCXO_VOLTAGE` is possible if needed.
 
 **Desense workaround flashed on the user's node 2026-11-30 10:37** (`LORA_DESENSE_WORKAROUND`, see
 OVERVIEW_ESP32 RF diagnostics): restart ladder 1 RX restart → 2 STDBY_XOSC → 3 STDBY_RC (oscillator

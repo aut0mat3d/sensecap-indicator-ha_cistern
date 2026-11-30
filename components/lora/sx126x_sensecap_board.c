@@ -6,6 +6,7 @@
 
 #include "bsp_i2c.h"
 #include "esp_timer.h"
+#include "tca9535.h"   /* [CISTERN PATCH] 16 bit input read for the clock detection pin */
 
 //#define SX126X_SPI_DBUG 
 
@@ -148,6 +149,45 @@ static uint8_t spi_transfer(uint8_t* data_in, uint8_t* data_out, size_t DataLeng
 	return true;
 }
 
+/* [CISTERN PATCH] Clock source, see SX126X_BOARD_CLOCK in sx126x-board.h */
+static bool s_have_tcxo = false;
+
+bool SX126xBoardHasTcxo( void )
+{
+    return s_have_tcxo;
+}
+
+static void sx126x_board_detect_clock( void )
+{
+#if SX126X_BOARD_CLOCK == SX126X_BOARD_CLOCK_AUTO
+    /* The pin is an output (low) until here: the TCA9535 driver starts with all pins as outputs */
+    p_io_expander->set_direction(SX126X_BOARD_CLOCK_DETECT_PIN, 0); //input
+    vTaskDelay(pdMS_TO_TICKS(5));
+    uint8_t high_cnt = 0, read_ok = 0;
+    for (int i = 0; i < 5; i++) {
+        uint16_t pins = 0;   /* 16 bit read: the board ops only return port 0 */
+        if (tca9535_read_input_pins(&pins) == ESP_OK) {
+            read_ok++;
+            if (pins & (1U << SX126X_BOARD_CLOCK_DETECT_PIN)) high_cnt++;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    s_have_tcxo = (high_cnt >= 3);
+    ESP_LOGI(TAG, "SX1262 clock: %s (auto: expander IO%u high in %u of %u reads)",
+             s_have_tcxo ? "TCXO" : "crystal", (unsigned)SX126X_BOARD_CLOCK_DETECT_PIN,
+             (unsigned)high_cnt, (unsigned)read_ok);
+#else
+    s_have_tcxo = (SX126X_BOARD_CLOCK == SX126X_BOARD_CLOCK_TCXO);
+    ESP_LOGI(TAG, "SX1262 clock: %s (fixed by SX126X_BOARD_CLOCK)", s_have_tcxo ? "TCXO" : "crystal");
+#endif
+    if (s_have_tcxo) {
+        ESP_LOGI(TAG, "SX1262 TCXO: DIO3 voltage code %u, wake-up %u ms",
+                 (unsigned)SX126X_BOARD_TCXO_VOLTAGE, (unsigned)SX126X_BOARD_TCXO_WAKEUP_MS);
+    } else {
+        ESP_LOGI(TAG, "SX1262 crystal: XTA / XTB trim %u", (unsigned)SX126X_BOARD_XTAL_TRIM);
+    }
+}
+
 void SX126xIoInit( void )
 {
     nss_set(1);
@@ -155,6 +195,7 @@ void SX126xIoInit( void )
     p_io_expander->set_direction(EXPANDER_IO_RADIO_RST, 1); //output
     p_io_expander->set_direction(EXPANDER_IO_RADIO_BUSY, 0); //input
     p_io_expander->set_direction(EXPANDER_IO_RADIO_DIO_1, 0); //input
+    sx126x_board_detect_clock();
 }
 
 
@@ -243,6 +284,13 @@ void SX126xIoDbgInit( void )
 
 void SX126xIoTcxoInit( void )
 {
+    /* [CISTERN PATCH] TCXO mode only on boards that have one (the chip is in STDBY_RC here).
+     * The delay is given in steps of 15.625 us. Calibration afterwards: the start-up calibration
+     * fails with a TCXO the chip did not know about yet. */
+    if (s_have_tcxo) {
+        SX126xSetDio3AsTcxoCtrl(SX126X_BOARD_TCXO_VOLTAGE, SX126xGetBoardTcxoWakeupTime() << 6);
+    }
+
     CalibrationParams_t calibParam;
     calibParam.Value = 0x7F;
     SX126xCalibrate( calibParam );
@@ -250,8 +298,7 @@ void SX126xIoTcxoInit( void )
 
 uint32_t SX126xGetBoardTcxoWakeupTime( void )
 {
-#define BOARD_TCXO_WAKEUP_TIME                      5
-    return BOARD_TCXO_WAKEUP_TIME;
+    return s_have_tcxo ? SX126X_BOARD_TCXO_WAKEUP_MS : 0;
 }
 
 void SX126xIoRfSwitchInit( void )

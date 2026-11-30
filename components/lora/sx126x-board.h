@@ -174,6 +174,39 @@ uint32_t SX126xGetDio1PinState( void );
  */
 void SX126xBoardGetDiag( uint32_t *nss_err, uint32_t *busy_read_err, uint32_t *busy_max_us, bool reset_max );
 
+/* [CISTERN PATCH] SX1262 reference clock of the board.
+ * SenseCAP Indicator boards exist with a 32 MHz crystal and with a TCXO supplied by DIO3. On TCXO
+ * boards the PCA9535 pin IO11 (IO1_3) has a pull-up (Seeed upstream SenseCAP_Indicator_ESP32,
+ * commits 55d1df47 / 38854d0a, 2025-01). Override for other hardware, e.g. in CMake:
+ *   target_compile_definitions(${COMPONENT_LIB} PRIVATE SX126X_BOARD_CLOCK=SX126X_BOARD_CLOCK_XTAL)
+ * Wrong settings: TCXO mode on a crystal board drives the crystal out of spec, crystal mode on a
+ * TCXO board leaves the TCXO unpowered (no reception at all). */
+#define SX126X_BOARD_CLOCK_AUTO   0   /* detect with SX126X_BOARD_CLOCK_DETECT_PIN at start-up */
+#define SX126X_BOARD_CLOCK_XTAL   1
+#define SX126X_BOARD_CLOCK_TCXO   2
+#ifndef SX126X_BOARD_CLOCK
+#define SX126X_BOARD_CLOCK            SX126X_BOARD_CLOCK_AUTO
+#endif
+#ifndef SX126X_BOARD_CLOCK_DETECT_PIN
+#define SX126X_BOARD_CLOCK_DETECT_PIN 11              /* IO expander pin, high = TCXO */
+#endif
+#ifndef SX126X_BOARD_TCXO_VOLTAGE
+#define SX126X_BOARD_TCXO_VOLTAGE     TCXO_CTRL_2_4V  /* DIO3 supply of the TCXO */
+#endif
+#ifndef SX126X_BOARD_TCXO_WAKEUP_MS
+#define SX126X_BOARD_TCXO_WAKEUP_MS   5
+#endif
+#ifndef SX126X_BOARD_XTAL_TRIM
+#define SX126X_BOARD_XTAL_TRIM        16              /* XTA / XTB load caps, hw 1.3 or above (older: 25) */
+#endif
+
+/*!
+ * \brief [CISTERN PATCH] Clock source in use (decided in SX126xIoInit).
+ *
+ * \retval true: TCXO controlled by DIO3, false: crystal
+ */
+bool SX126xBoardHasTcxo( void );
+
 /*!
  * \brief Gets the current Radio OperationMode variable
  *

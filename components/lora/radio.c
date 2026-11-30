@@ -1067,14 +1067,20 @@ void RadioSleep( void )
 
 void RadioStandby( void )
 {
+    /* [CISTERN PATCH] Clock source of the board (as Seeed upstream 55d1df47): with a TCXO the trim
+     * caps do not apply and STDBY_RC lets the chip power the TCXO via DIO3 only when needed */
+    if( SX126xBoardHasTcxo( ) )
+    {
+        SX126xSetStandby( STDBY_RC );
+        return;
+    }
+
     SX126xSetStandby( STDBY_XOSC ); //todo
 
-    // set PF
-    //uint8_t xt_config= 25;
-    uint8_t xt_config= 16;   // hw verion 1.3 or above
-    //printf("xt_config:%d\r\n", xt_config);
-    SX126xWriteRegister(REG_XTA_TRIM, xt_config);
-    SX126xWriteRegister(REG_XTB_TRIM, xt_config);
+    // set PF (crystal load caps; must be written in STDBY_XOSC, the state machine overwrites them
+    // when entering it). Older hardware used 25, hw version 1.3 or above uses 16.
+    SX126xWriteRegister(REG_XTA_TRIM, SX126X_BOARD_XTAL_TRIM);
+    SX126xWriteRegister(REG_XTB_TRIM, SX126X_BOARD_XTAL_TRIM);
 }
 
 void RadioRx( uint32_t timeout )
