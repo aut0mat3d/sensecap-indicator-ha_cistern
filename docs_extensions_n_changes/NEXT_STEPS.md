@@ -151,6 +151,58 @@ simultaneous uplinks of further sensors; the current 1.5–2.8 s ("before packet
 Time broadcast: decouple from SNTP (3600 s from boot), place it into a free gap computed from the observed
 RX cycles of sensors and peers, skip it when a retransmit carried the UTC in the last hour, 3611 s fallback.
 
+### Review 2026-11-30: LoRaWAN parsing, sensor downlink, P2P (read-only, nothing changed yet)
+
+Sources: `main/lora/lora_model.c`, `rp2040/src/lorasensors.cpp`, `sdcontent/decoder/EM500-SWL.json`,
+Milesight EM500 manual (Class A, LoRaWAN 1.0.2 / 1.0.3, ABP / OTAA, application port 85 by default) and
+`em500-swl-encoder.js` (downlinks `FF..` on port 85: reboot `FF10FF`, report status `FF28FF`, report
+interval `FF03 <u16 LE>` 60–64800 s, sync time `FF4A00`, time sync enable, alarms, D2D ...).
+
+LoRaWAN uplink parsing (correctness, independent of the protocol work):
+1. **FOpts are ignored** by both parsers (FHDR is assumed to be 7 bytes, FPort at byte 8). The sensor
+   frames are 18 bytes: MHDR + DevAddr + FCtrl + FCnt (8) + **FOpts 1 byte `0x0D`** + **FPort `0x55` = 85**
+   + FRMPayload 4 + MIC 4. `0x0D` is the MAC command DeviceTimeReq (LoRaWAN 1.0.3, the sensor's time sync
+   asks in every uplink and never gets an answer). What we call "FPort 13" is that FOpts byte; the
+   "plain 0x55 byte" is the real FPort. `EM500-SWL.json` `fport_config` (fport 13, partial encryption,
+   offset 1) is a workaround for the misparse (a FRMPayload is always fully encrypted). It breaks as soon
+   as the sensor sends no or other MAC commands (e.g. LinkCheckReq `0x02` with rejoin mode). To verify
+   in the next build: log FCtrl (FOptsLen must be 1). Fix: parse FOptsLen (ESP32 + RP2040), decoder JSON
+   back to standard (port 85, full encryption) – firmware and SD cards of all nodes change together.
+2. **16-bit FCnt** is used for decryption and the downlink MIC; LoRaWAN 1.0.x counts 32 bit. After
+   65536 uplinks (5 min interval: ~227 days; FCnt 24150 on 2026-11-30 → about April 2027) every payload
+   decrypts to garbage. Fix: 32-bit FCnt per device, resolved with the MIC (try the next high word),
+   high word persisted (RP2040 / SD).
+3. **No uplink MIC check** (NwkSKey): a foreign device with the same DevAddr or a corrupted frame is
+   accepted. The MIC check also solves 2.
+
+Sensor downlink / parametrization:
+4. The reaction is built on the misparse: trigger fport 228 / prefix 0x55 never matches (no REACTION in
+   any log since 2026-11-29). Only `reactions[0]` is used; `timing_mode` is parsed on the RP2040 but not
+   sent to the ESP32; `max_retries` and `trigger_encrypted` are not used on the ESP32. No manual command
+   path exists (the "DEFERRED manual command" branch has no caller).
+5. Random CLAIM 30–700 ms before the downlink: remove (user: exact time frame, no claim, no random).
+6. Timing is not exact: target = RxDone *processing* time + 980 ms; IRQ poll 10 ms, task loop 10 ms and
+   the TX setup over the IO expander (every SPI command toggles NSS via I2C) → TX start about
+   0.98–1.04 s after the uplink end. Better: precise RxDone timestamp (fast poll while `s_rx_busy`),
+   TX config + buffer prepared right after decoding, only `SetTx` at the target time.
+7. FCntDown = FCntUp of the trigger uplink: monotonic, fine for ABP sensors that only talk to us,
+   conflicts with a real network server; 16-bit issue as in 2. Downlinks are sent with payload CRC on
+   (LoRaWAN downlinks have none; works because the explicit header carries the flag, but off-spec).
+8. Unconfirmed only: no proof of delivery. Option: Confirmed Data Down → the sensor sets ACK in FCtrl of
+   its next uplink = natural retry condition for `max_retries`; or verify via the status report.
+9. Multiple masters: proposal "downlink owner" flag per device in the devices JSON of one node (no
+   on-air negotiation, exact timing).
+10. Extensible: a generic LoRaWAN Class A responder (RX1 delay, RX2 frequency / DR, confirmed, MAC
+    answers) parametrized from the decoder JSON; vendor specifics stay in `commands`. Answering
+    DeviceTimeReq (DeviceTimeAns, GPS epoch) would give the sensor a correct clock (its data storage /
+    `20CE` history retransmission uses it).
+
+P2P (besides the known missing coordination):
+11. No protocol version field; mesh AES-CTR nonce = (DevAddr, FCnt16) repeats after the 16-bit wrap;
+    no authentication (CTR without MAC). For the new frame types: version, 32-bit FCnt, short MAC.
+12. Time line after an uplink to respect: RX1 downlink at 1.0 s (+ airtime), RX2 at 2.0 s on
+    869.525 MHz / SF12 (> 1 s airtime) if ever used, P2P contention only after the reply window.
+
 ### Verification of the 2026-11-19 fixes
 
 | Observation | Meaning / next action |
