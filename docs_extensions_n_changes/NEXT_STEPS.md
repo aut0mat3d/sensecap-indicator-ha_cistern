@@ -213,6 +213,25 @@ TLV, which needs that rule. So: firmware on all nodes first, JSON cleanup (drop 
 reaction schema) afterwards. Nobody may answer DeviceTimeReq before all nodes parse FOpts (the sensor
 would stop sending it and old parsers would misread every frame).
 
+Report interval auto-config (user proposal 2026-11-30, spec draft, not implemented):
+A downlink that changes the report interval (or a change with the Milesight ToolBox app) makes
+`report_interval_sec` wrong on every node except the initiating one (which writes its JSON directly).
+No broadcast of the change (unknown reach, nodes may be off); instead each node learns it from what it
+receives:
+* Estimate per step between two received frames of a device: `period = Δt / ΔFCnt`. The FCnt says how
+  many uplinks lay in between, so reception holes do not create false multiples (2T, 3T).
+* Adopt when ≥ 10 consecutive step estimates lie within ±5 % of their median and the median differs
+  from the configured value by > 5 %. Tolerance at least ± twice the P2P retransmit window (frames via
+  P2P arrive 1.5–2.8 s late today, more with CLAIM slots), which matters for 60 s intervals.
+* Outliers: extra uplinks (threshold alarms, status replies, history retransmission `20CE`, LinkCheck)
+  shorten single steps – median based; a FCnt step backwards (sensor reboot / rejoin) restarts the
+  learner; the 16-bit wrap is handled.
+* Write-back: only the number after `"report_interval_sec":` in the device JSON is replaced (stream copy
+  to a temp file + rename, no ArduinoJson rewrite: keeps the user's formatting, needs little RP2040 RAM),
+  logged with old / new value; the running config (archive expected interval, ESP32 device watchdog,
+  virtual decoder effective interval, HA expire_after) is reloaded.
+* Side benefit: ΔFCnt also gives the real loss rate per device (received / expected frames).
+
 P2P (besides the known missing coordination):
 11. No protocol version field; mesh AES-CTR nonce = (DevAddr, FCnt16) repeats after the 16-bit wrap;
     no authentication (CTR without MAC). For the new frame types: version, 32-bit FCnt, short MAC.
