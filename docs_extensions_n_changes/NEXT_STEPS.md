@@ -192,6 +192,21 @@ announcement for the same sensor defers to the next uplink), DeviceTimeAns (only
 Test plan: `lora_dl 05975DC9 85 FF28FF confirmed` (read status: ACK + device info uplink), then
 `lora_dl 05975DC9 85 FF035802` (interval 600 s), watch the uplink period, back with `FF032C01` (300 s).
 
+**First downlink field test 2026-12-01 (user's node, EM500 0x05975DC9):** RX1 timing exact (TX at uplink end
++ 1000.5 ms, uplink end ±0.2..1 ms, SetTx call ~1 ms). `FF28FF confirmed` with FCntDown = FCntUp (24418..24420):
+no ACK, ignored. Same with `fcnt=10000`: **accepted** – the sensor sent an extra uplink 1.2 s after the
+downlink (FCnt 24422, FCtrl 0x20 = ACK, no FOpts, depth only). → The EM500 enforces LoRaWAN 1.0.2
+MAX_FCNT_GAP (16384): its FCntDown was < 10000 (never got an accepted downlink before, or reset), 24418 was
+too far ahead. Its FCntDown is now 10000 → "from uplink" (24.4k) is within the gap again.
+**Open (FCntDown policy):** FCntUp as FCntDown only works while FCntUp − last accepted FCntDown < 16384 (a
+downlink at least every ~57 days at 5 min). Proposal: remember the last ACKed FCntDown per device (NVS / device
+JSON), send last + 1; without a known value (new node / lost) fall back to probing (FCntUp, then −16000 steps)
+with confirmed downlinks. With several nodes the sensor's counter is shared → part of the P2P announcement.
+Extra uplinks (ACK carrier 2 s after a regular one) must not disturb the report interval learner.
+FF28FF ("report_status") gave no device-info channels (`FF 01/09/0A/16/0F`), neither in the ACK uplink nor in
+the next regular one (09:56, which came 2.2 s later than the old 300.4 s raster: the extra uplink shifts
+the schedule). Device info probably only after a reboot (`FF10FF`, user memory) – not tried (remote sensor).
+
 **Neighbour table (user 2026-12-01, with the new P2P format):** `lora_p2p_peer_t` is keyed by the relayed
 sensor DevAddr, P2P frames carry no sender id → two relaying nodes merge into one entry. Needed: node id in
 the new P2P frames, a table per (sensor, node) with the RSSI/SNR at which that node hears the sensor (reported
