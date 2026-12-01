@@ -1472,14 +1472,23 @@ void lorasensors_process_raw_frame(PacketSerial &ps, const uint8_t *buffer, size
     int8_t snr = static_cast<int8_t>(buffer[7]);
     uint8_t phy_len = buffer[8];
 
-    if (size < 9 + phy_len || phy_len < 13) return;
+    if (size < 9 + phy_len || phy_len < 12) return;
     const uint8_t *phy_payload = &buffer[9];
 
+    /* PHYPayload = MHDR | DevAddr 4 | FCtrl | FCnt 2 | FOpts 0..15 | [FPort | FRMPayload] | MIC 4.
+     * FOptsLen = FCtrl low nibble (the EM500 sends DeviceTimeReq 0x0D there in every uplink; until
+     * 2026-12 that byte was read as "FPort 13"). P2P retransmits arrive with FCtrl 0 (no FOpts). */
+    uint8_t fopts_len = phy_payload[5] & 0x0F;
     uint32_t fcnt = phy_payload[6] | (phy_payload[7] << 8);
-    uint8_t fport = phy_payload[8];
+    if (phy_len < 13 + fopts_len) {
+        DBG_LORA_PRINTF("Frame 0x%08X FCnt %lu without FPort / FRMPayload (FOptsLen %u) - nothing to decode.",
+                        dev_addr, fcnt, fopts_len);
+        return;
+    }
+    uint8_t fport = phy_payload[8 + fopts_len];
 
-    const uint8_t *frm_payload = &phy_payload[9];
-    size_t frm_len = phy_len - 9 - 4;
+    const uint8_t *frm_payload = &phy_payload[9 + fopts_len];
+    size_t frm_len = phy_len - 13 - fopts_len;
 
     int8_t dev_idx = -1;
     const lora_device_config_t *dev = NULL;
@@ -1505,8 +1514,8 @@ void lorasensors_process_raw_frame(PacketSerial &ps, const uint8_t *buffer, size
 
     const lora_decoder_t &dec = g_decoders[dec_idx];
 
-    DBG_LORA_PRINTF("Frame Header -> DevAddr: 0x%08X | FCnt: %lu | FPort: %u | RSSI: %d dBm | SNR: %d dB",
-                    dev_addr, fcnt, fport, rssi, snr);
+    DBG_LORA_PRINTF("Frame Header -> DevAddr: 0x%08X | FCnt: %lu | FPort: %u | RSSI: %d dBm | SNR: %d dB | FOptsLen: %u",
+                    dev_addr, fcnt, fport, rssi, snr, fopts_len);
 
     if (dev->reaction.valid && fport == dev->reaction.trigger_fport) {
         if (frm_len > 0 && frm_payload[0] == dev->reaction.trigger_prefix) {

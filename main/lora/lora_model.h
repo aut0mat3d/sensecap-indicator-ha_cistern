@@ -155,6 +155,8 @@ typedef struct {
     int16_t          last_rssi;
     int8_t           last_snr;
     uint16_t         last_fcnt;
+    uint16_t         fcnt_high;        /* Upper 16 bits of the 32-bit uplink FCnt (only 16 bits are on air), resolved via the MIC */
+    bool             mic_verified;     /* An uplink MIC of this device matched since boot / config reload (nwk_skey proven) */
     uint32_t         rx_count;
     bool             is_p2p_relayed;   /* True if last reception arrived via P2P Mesh */
     lora_dev_state_t state;

@@ -32,11 +32,11 @@ becomes ESTIMATED once `last_rx + 300 + 15 + 6 s` passed); "3 grey + 1 black" = 
 Tooling:
 
 ```sh
-systemd-run --user --unit=sensecap-logger python3 scripts/sensecap_serial_logger.py   # both consoles, 2 h files
+systemd-run --user --unit=sensecap-logger python3 $PWD/scripts/sensecap_serial_logger.py   # absolute path: systemd-run starts in ~
 systemctl --user stop sensecap-logger                                                 # before flashing
 echo "lora_scan 863 870 25" > ~/sensecap_logs/esp32.cmd                                # console command via FIFO
 python3 scripts/sensecap_gap_analyze.py [--since "YYYY-MM-DD HH:MM"]                   # per-FCnt report
-systemd-run --user --unit=sensecap-deaf-probe python3 scripts/sensecap_deaf_probe.py   # auto rssi/scan on a deaf radio
+systemd-run --user --unit=sensecap-deaf-probe python3 $PWD/scripts/sensecap_deaf_probe.py   # auto rssi/scan on a deaf radio
 journalctl --user -u sensecap-deaf-probe                                              # what the probe did
 echo "arc_dump depth raw 240" > ~/sensecap_logs/rp2040.cmd                             # RP2040 archive as CSV
 ```
@@ -169,7 +169,16 @@ simultaneous uplinks of further sensors; the current 1.5–2.8 s ("before packet
 Time broadcast: decouple from SNTP (3600 s from boot), place it into a free gap computed from the observed
 RX cycles of sensors and peers, skip it when a retransmit carried the UTC in the last hour, 3611 s fallback.
 
-### Review 2026-11-30: LoRaWAN parsing, sensor downlink, P2P (read-only, nothing changed yet)
+### Review 2026-11-30: LoRaWAN parsing, sensor downlink, P2P
+
+**Points 1–3 implemented 2026-12-01** (flashed on the user's node 08:22 together with the RP2040 8 KB JSON
+buffer): FOptsLen parsed on ESP32 + RP2040, MIC check with 32-bit FCnt resolution, `Uplink '<name>': ...`
+log line per uplink, `mic fail` counter in `[RF]`, RP2040 `Frame Header` line ends with `FOptsLen`. Details
+OVERVIEW_DATAFLOW §2. The old decoder JSON keeps working (its fport 13 rule no longer matches direct uplinks;
+frames now decode as FPort 85 with full decryption). To verify: FOptsLen 1 / FOpts `0D` / FPort 85 / MIC ok
+in the log, depth values unchanged, P2P from not yet updated nodes (fport 13 + `0x55`) still decoded.
+**Father's node needs this firmware before the JSON cleanup** (drop `fport_config` from `EM500-SWL.json`).
+
 
 Sources: `main/lora/lora_model.c`, `rp2040/src/lorasensors.cpp`, `sdcontent/decoder/EM500-SWL.json`,
 Milesight EM500 manual (Class A, LoRaWAN 1.0.2 / 1.0.3, ABP / OTAA, application port 85 by default) and

@@ -23,7 +23,8 @@ after the last `0x35` / `0x46`.
 ## 2. LoRa uplink (master node with keys)
 
 ```
-SX1262 RX (ESP32 lora_model) ─► duplicate cache ─► MIC/AES decrypt with app_skey/nwk_skey
+SX1262 RX (ESP32 lora_model) ─► FHDR parse (FOptsLen) ─► MIC check (nwk_skey, resolves 32-bit FCnt)
+   ─► duplicate cache ─► AES decrypt with app_skey (FPort > 0) / nwk_skey (FPort 0)
    ├─ 0x36 LORA_RAW_FRAME (decrypted) ─► RP2040 lorasensors_process_raw_frame()
    │       ├─ decode mappings ─► 0xBB LORA_TELEMETRY per key ─► ESP32 VIEW_EVENT_LORA_TELEMETRY
    │       ├─ data_storage_add_point()       (archive)
@@ -31,6 +32,18 @@ SX1262 RX (ESP32 lora_model) ─► duplicate cache ─► MIC/AES decrypt with 
    └─ P2P RETRANSMIT (type 0x02, mesh AES-CTR, piggybacked UTC) to listener nodes
 ```
 Listener nodes (no keys) ignore direct sensor uplinks and only accept the master's P2P retransmit.
+
+**Uplink frame** (LoRaWAN 1.0.x): `MHDR | DevAddr 4 | FCtrl | FCnt 2 | FOpts 0..15 | [FPort | FRMPayload] | MIC 4`,
+FOptsLen = FCtrl low nibble. Both parsers (ESP32 `lorawan_parse_uplink`, RP2040
+`lorasensors_process_raw_frame`) honour FOptsLen since 2026-12-01; before, FPort was read at byte 8, so the
+EM500's FOpts byte `0x0D` (DeviceTimeReq) appeared as "FPort 13" (worked around by `fport_config` in the
+decoder JSON). The ESP32 logs every matched uplink (`Uplink '<name>': MHDR, FCtrl (ADR, ACK, FOptsLen),
+FOpts, FPort, FCnt, MIC`). Only the low 16 FCnt bits are on air: the high word is taken from the MIC
+(cached, cached + 1, then a search 0..64), so decryption keeps working after 65536 uplinks. A MIC mismatch
+drops the frame (`mic fail` in the `[RF]` line) once that device had a verified MIC since boot; before, the
+frame is accepted with a warning (wrong `nwk_skey` must not silence a sensor), `LORA_UPLINK_MIC_STRICT 1`
+always drops. No `nwk_skey` → MIC unchecked. `0x36` forwards the frame with its FOpts; P2P retransmits carry
+FPort + FRMPayload only (synthetic frame with FCtrl 0). The duplicate cache and P2P still use FCnt16.
 
 ## 3. P2P mesh frame types (first bytes: sync word, type)
 

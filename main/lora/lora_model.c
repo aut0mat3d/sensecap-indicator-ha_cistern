@@ -128,7 +128,7 @@ static volatile uint32_t s_pending_time_bcast_utc = 0;
 
 static struct {
     uint32_t irq_preamble, irq_hdr_ok, irq_hdr_err, irq_crc_err, irq_rx_done, irq_timeout;
-    uint32_t p2p, dup, direct, unknown, tx;
+    uint32_t p2p, dup, direct, unknown, mic_fail, tx;
     int16_t  noise_min, noise_max;
     int32_t  noise_sum;
     uint16_t noise_n;
@@ -266,13 +266,13 @@ static void rf_diag_report(bool radio_idle) {
     int avg = s_rfd.noise_n ? (int)(s_rfd.noise_sum / s_rfd.noise_n) : 0;
     ESP_LOGI("lora_rf",
              "[RF] 30s: irq preamble %lu, hdr ok %lu, hdr err %lu, crc err %lu, rx done %lu, timeout %lu | "
-             "p2p %lu, dup %lu, direct %lu, unknown %lu | tx %lu | noise %d/%d/%d dBm (floor %.0f) | "
+             "p2p %lu, dup %lu, direct %lu, unknown %lu, mic fail %lu | tx %lu | noise %d/%d/%d dBm (floor %.0f) | "
              "loop gap max %lu ms, loop max %lu ms | nss err %lu, busy err %lu, busy max %lu ms | "
              "sync 0x%02X%02X, errors 0x%04X, mode %u, cmd %u | recoveries %lu%s%s",
              (unsigned long)s_rfd.irq_preamble, (unsigned long)s_rfd.irq_hdr_ok, (unsigned long)s_rfd.irq_hdr_err,
              (unsigned long)s_rfd.irq_crc_err, (unsigned long)s_rfd.irq_rx_done, (unsigned long)s_rfd.irq_timeout,
              (unsigned long)s_rfd.p2p, (unsigned long)s_rfd.dup, (unsigned long)s_rfd.direct,
-             (unsigned long)s_rfd.unknown, (unsigned long)s_rfd.tx,
+             (unsigned long)s_rfd.unknown, (unsigned long)s_rfd.mic_fail, (unsigned long)s_rfd.tx,
              s_rfd.noise_n ? s_rfd.noise_min : 0, avg, s_rfd.noise_n ? s_rfd.noise_max : 0, s_noise_floor_ema,
              (unsigned long)(s_rfd.loop_gap_max_us / 1000), (unsigned long)(s_rfd.loop_max_us / 1000),
              (unsigned long)nss_err, (unsigned long)busy_err, (unsigned long)(busy_max_us / 1000),
@@ -783,33 +783,125 @@ static void lora_mesh_cipher_payload(const uint8_t *key, uint32_t dev_addr, uint
 
 /**
  * @brief LoRaWAN 1.0.x MIC Calculation using AES-128 CMAC over B0 + Message.
+ * @return false if the message is too long or the CMAC failed (out_mic is then left unchanged).
  */
-static void lorawan_calculate_mic(const uint8_t *nwk_skey, uint32_t dev_addr, uint8_t dir, uint32_t fcnt,
+static bool lorawan_calculate_mic(const uint8_t *nwk_skey, uint32_t dev_addr, uint8_t dir, uint32_t fcnt,
                                   const uint8_t *msg, size_t msg_len, uint8_t *out_mic) {
-    if (!nwk_skey || !msg || !out_mic || msg_len == 0) return;
+    if (!nwk_skey || !msg || !out_mic || msg_len == 0 || msg_len > 255) return false;
 
-    uint8_t b0[16] = {0};
-    b0[0] = 0x49;
-    b0[5] = dir; /* 0x00 = Uplink, 0x01 = Downlink */
-    memcpy(&b0[6], &dev_addr, 4);
-    memcpy(&b0[10], &fcnt, 4);
-    b0[15] = (uint8_t)msg_len;
-
-    /* Prepare CMAC buffer = B0 (16B) + Msg (msg_len B) */
-    size_t cmac_input_len = 16 + msg_len;
-    uint8_t *cmac_buf = (uint8_t*)malloc(cmac_input_len);
-    if (!cmac_buf) return;
-
-    memcpy(cmac_buf, b0, 16);
+    /* CMAC buffer = B0 (16 B) + Msg (msg_len B); on the stack, it is computed several times per
+     * uplink while the frame counter is resolved */
+    uint8_t cmac_buf[16 + 255];
+    memset(cmac_buf, 0, 16);
+    cmac_buf[0] = 0x49;
+    cmac_buf[5] = dir; /* 0x00 = Uplink, 0x01 = Downlink */
+    memcpy(&cmac_buf[6], &dev_addr, 4);
+    memcpy(&cmac_buf[10], &fcnt, 4);
+    cmac_buf[15] = (uint8_t)msg_len;
     memcpy(&cmac_buf[16], msg, msg_len);
 
     const mbedtls_cipher_info_t *cipher_info = mbedtls_cipher_info_from_type(MBEDTLS_CIPHER_AES_128_ECB);
     uint8_t cmac_out[16] = {0};
-
-    mbedtls_cipher_cmac(cipher_info, nwk_skey, 128, cmac_buf, cmac_input_len, cmac_out);
+    if (mbedtls_cipher_cmac(cipher_info, nwk_skey, 128, cmac_buf, 16 + msg_len, cmac_out) != 0) return false;
     memcpy(out_mic, cmac_out, 4); /* First 4 bytes form LoRaWAN MIC */
+    return true;
+}
 
-    free(cmac_buf);
+/* ── LoRaWAN uplink header and frame counter ───────────────────────────────
+ * PHYPayload = MHDR | FHDR (DevAddr 4, FCtrl 1, FCnt 2, FOpts 0..15) | [FPort | FRMPayload] | MIC 4.
+ * FOptsLen is the low nibble of FCtrl. The Milesight EM500 carries one FOpts byte 0x0D
+ * (DeviceTimeReq) in every uplink; before 2026-12 both parsers assumed a 7 byte FHDR and read
+ * that byte as "FPort 13" (decoder JSON fport_config worked around it). */
+#define LORAWAN_MTYPE_UNCONF_UP 0x40
+#define LORAWAN_MTYPE_CONF_UP   0x80
+
+/* Only the low 16 bits of the 32-bit uplink FCnt are on air. The high word is found with the MIC:
+ * cached value, cached + 1 (16-bit rollover), then a search over 0..LORA_FCNT_HIGH_SEARCH_MAX
+ * (first frame after boot / config reload, sensor counter reset). 64 covers 4.2 million uplinks. */
+#define LORA_FCNT_HIGH_SEARCH_MAX 64
+
+/* 1 = an uplink whose MIC matches no frame counter candidate is always dropped.
+ * 0 = it is dropped once a MIC of that device has matched since boot; before that it is accepted
+ *     with a warning, so a wrong nwk_skey in a device JSON shows up in the log instead of silencing
+ *     the sensor. */
+#ifndef LORA_UPLINK_MIC_STRICT
+#define LORA_UPLINK_MIC_STRICT 0
+#endif
+
+typedef struct {
+    uint8_t  mhdr;
+    uint8_t  fctrl;
+    uint8_t  fopts_len;
+    uint16_t fcnt16;
+    bool     has_fport;   /* false: MAC-only frame without FPort / FRMPayload */
+    uint8_t  fport;
+    size_t   frm_idx;     /* index of the FRMPayload in the PHYPayload */
+    size_t   frm_len;
+} lorawan_uplink_hdr_t;
+
+/**
+ * @brief Parses MHDR / FHDR / FPort of a LoRaWAN data uplink.
+ * @return false if the frame is no data uplink or too short for its FOptsLen.
+ */
+static bool lorawan_parse_uplink(const uint8_t *p, size_t size, lorawan_uplink_hdr_t *h) {
+    memset(h, 0, sizeof(*h));
+    if (size < 12) return false;
+    h->mhdr = p[0];
+    uint8_t mtype = p[0] & 0xE0;
+    if ((mtype != LORAWAN_MTYPE_UNCONF_UP && mtype != LORAWAN_MTYPE_CONF_UP) || (p[0] & 0x03) != 0) return false;
+    h->fctrl = p[5];
+    h->fopts_len = p[5] & 0x0F;
+    h->fcnt16 = (uint16_t)(p[6] | (p[7] << 8));
+    size_t fhdr_end = 8 + h->fopts_len; /* MHDR 1 + FHDR 7 + FOpts */
+    if (size < fhdr_end + 4) return false;
+    if (size == fhdr_end + 4) return true; /* no FPort */
+    h->has_fport = true;
+    h->fport = p[fhdr_end];
+    h->frm_idx = fhdr_end + 1;
+    h->frm_len = size - h->frm_idx - 4;
+    return true;
+}
+
+static bool lorawan_mic_matches(const lora_device_config_t *dev, const uint8_t *p, size_t size, uint32_t fcnt32) {
+    uint8_t mic[4];
+    if (!lorawan_calculate_mic(dev->nwk_skey, dev->dev_addr, 0x00, fcnt32, p, size - 4, mic)) return false;
+    return memcmp(mic, &p[size - 4], 4) == 0;
+}
+
+/**
+ * @brief Checks the uplink MIC with the NwkSKey and resolves the 32-bit FCnt.
+ * Tries the cached high word, the next one (rollover), then searches 0..LORA_FCNT_HIGH_SEARCH_MAX.
+ * @return true and *fcnt32 on a matching MIC; false if no candidate matches.
+ */
+static bool lorawan_verify_uplink(const lora_device_config_t *dev, lora_device_status_t *st,
+                                  const uint8_t *p, size_t size, uint16_t fcnt16, uint32_t *fcnt32) {
+    uint32_t tried[2] = { st->fcnt_high, (uint32_t)st->fcnt_high + 1 };
+    bool found = false;
+    uint32_t high = 0;
+    for (int i = 0; i < 2 && !found; i++) {
+        if (tried[i] <= 0xFFFF && lorawan_mic_matches(dev, p, size, (tried[i] << 16) | fcnt16)) {
+            found = true;
+            high = tried[i];
+        }
+    }
+    for (uint32_t h = 0; h <= LORA_FCNT_HIGH_SEARCH_MAX && !found; h++) {
+        if (h == tried[0] || h == tried[1]) continue;
+        if (lorawan_mic_matches(dev, p, size, (h << 16) | fcnt16)) {
+            found = true;
+            high = h;
+        }
+    }
+    if (!found) return false;
+
+    *fcnt32 = (high << 16) | fcnt16;
+    if (!st->mic_verified || high != st->fcnt_high) {
+        ESP_LOGI(TAG, "Uplink MIC verified for '%s': 32-bit FCnt %lu (high word %lu%s)",
+                 dev->device_name, (unsigned long)*fcnt32, (unsigned long)high,
+                 (st->mic_verified && high != st->fcnt_high) ? ", changed" : "");
+    }
+    st->fcnt_high = (uint16_t)high;
+    st->mic_verified = true;
+    return true;
 }
 
 /* ── Public Queue API Implementation ────────────────────────────────────── */
@@ -1259,15 +1351,23 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
         }
         esp_event_post_to(view_event_handle, VIEW_EVENT_BASE, VIEW_EVENT_LORA_DIAG_DATA, &diag_evt, sizeof(diag_evt), portMAX_DELAY);
 
-        /* Standard-conform LoRaWAN 1.0.x Key selection & Partial Decryption */
+        /* Standard-conform LoRaWAN 1.0.x header parsing, MIC check, key selection & decryption */
+        lorawan_uplink_hdr_t hdr;
         uint8_t fport = 0;
-        uint16_t fcnt = 0;
+        uint32_t fcnt32 = 0;
         size_t frm_len = 0;
+        size_t frm_idx = 0;
 
-        if (matched && size >= 13) {
-            fcnt  = payload[6] | (payload[7] << 8);
-            fport = payload[8];
-            frm_len = size - 9 - 4;
+        if (matched) {
+            if (!lorawan_parse_uplink(payload, size, &hdr)) {
+                ESP_LOGW(TAG, "Device '%s': no valid LoRaWAN data uplink (MHDR 0x%02X, %u bytes, FCtrl 0x%02X) - ignored",
+                         matched->device_name, payload[0], size, (size > 5) ? payload[5] : 0);
+                Radio.RxBoosted(0);
+                return;
+            }
+            fport = hdr.fport;
+            frm_len = hdr.frm_len;
+            frm_idx = hdr.frm_idx;
 
             /* Guard: If this node has no keys for this device, it is a listener/slave:
              * 1. Do NOT add to duplicate cache (otherwise the valid decrypted P2P Retransmit will be discarded!)
@@ -1281,7 +1381,41 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
                 return;
             }
 
-            add_duplicate_frame(rx_dev_addr, fcnt);
+            /* MIC check (NwkSKey) before the in-place decryption; it also yields the 32-bit FCnt */
+            lora_device_status_t *st = &s_device_status[matched_idx];
+            static const uint8_t zero_key[16] = {0};
+            const char *mic_state;
+            if (memcmp(matched->nwk_skey, zero_key, 16) == 0) {
+                mic_state = "unchecked (no nwk_skey)";
+                fcnt32 = ((uint32_t)st->fcnt_high << 16) | hdr.fcnt16;
+            } else if (lorawan_verify_uplink(matched, st, payload, size, hdr.fcnt16, &fcnt32)) {
+                mic_state = "ok";
+            } else {
+                s_rfd.mic_fail++;
+                if (LORA_UPLINK_MIC_STRICT || st->mic_verified) {
+                    ESP_LOGW(TAG, "Uplink MIC mismatch for '%s' (FCnt %u, %u bytes): corrupted frame or foreign device "
+                             "with the same DevAddr - dropped", matched->device_name, hdr.fcnt16, size);
+                    Radio.RxBoosted(0);
+                    return;
+                }
+                ESP_LOGW(TAG, "Uplink MIC mismatch for '%s' (FCnt %u) and no uplink of this device verified since boot: "
+                         "check nwk_skey in the device JSON - frame accepted unverified",
+                         matched->device_name, hdr.fcnt16);
+                mic_state = "MISMATCH (accepted, unverified)";
+                fcnt32 = ((uint32_t)st->fcnt_high << 16) | hdr.fcnt16;
+            }
+
+            char fopts_hex[3 * 15 + 1] = "-";
+            for (uint8_t i = 0; i < hdr.fopts_len; i++) {
+                snprintf(&fopts_hex[3 * i], 4, "%s%02X", i ? " " : "", payload[8 + i]);
+            }
+            ESP_LOGI(TAG, "Uplink '%s': MHDR 0x%02X, FCtrl 0x%02X (ADR %u, ACK %u, FOptsLen %u), FOpts %s, FPort %s%u, "
+                     "FCnt %lu, FRMPayload %u bytes, MIC %s",
+                     matched->device_name, hdr.mhdr, hdr.fctrl, (hdr.fctrl >> 7) & 1, (hdr.fctrl >> 5) & 1,
+                     hdr.fopts_len, fopts_hex, hdr.has_fport ? "" : "none ", fport, (unsigned long)fcnt32,
+                     (unsigned)frm_len, mic_state);
+
+            add_duplicate_frame(rx_dev_addr, hdr.fcnt16);
 
             if (frm_len > 0) {
                 const lora_fport_config_t *fp_cfg = &matched->fport_cfg;
@@ -1297,29 +1431,31 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
                         const uint8_t *key_to_use = (fp_cfg->key_type == 1) ? matched->nwk_skey : matched->app_skey;
                         size_t cipher_len = frm_len - cipher_offset;
 
-                        lorawan_cipher_payload(key_to_use, rx_dev_addr, 0x00, (uint32_t)fcnt,
-                                               &payload[9 + cipher_offset], cipher_len, &payload[9 + cipher_offset]);
+                        lorawan_cipher_payload(key_to_use, rx_dev_addr, 0x00, fcnt32,
+                                               &payload[frm_idx + cipher_offset], cipher_len, &payload[frm_idx + cipher_offset]);
 
                         ESP_LOGI(TAG, "Partially decrypted FRMPayload (FPort %u, Offset %u, %u bytes): %02X | %02X %02X %02X %02X",
                                  fport, cipher_offset, (unsigned)cipher_len,
-                                 payload[9], payload[10], payload[11], payload[12], payload[13]);
+                                 payload[frm_idx], payload[frm_idx + 1], payload[frm_idx + 2],
+                                 payload[frm_idx + 3], payload[frm_idx + 4]);
                     }
                 } else { /* Full (Standard LoRaWAN) */
                     const uint8_t *key_to_use = (fport == 0) ? matched->nwk_skey : matched->app_skey;
                     
-                    lorawan_cipher_payload(key_to_use, rx_dev_addr, 0x00, (uint32_t)fcnt,
-                                           &payload[9], frm_len, &payload[9]);
+                    lorawan_cipher_payload(key_to_use, rx_dev_addr, 0x00, fcnt32,
+                                           &payload[frm_idx], frm_len, &payload[frm_idx]);
 
                     ESP_LOGI(TAG, "Decrypted FRMPayload (FPort %u, %u bytes): %02X %02X %02X %02X %02X",
                              fport, (unsigned)frm_len,
-                             payload[9], payload[10], payload[11], payload[12], payload[13]);
+                             payload[frm_idx], payload[frm_idx + 1], payload[frm_idx + 2],
+                             payload[frm_idx + 3], payload[frm_idx + 4]);
                 }
             }
         }
 
         /* Generic JSON-driven reaction evaluation */
-        if (matched && matched->reaction.valid && fport == matched->reaction.trigger_fport) {
-            if (size >= 10 && payload[9] == matched->reaction.trigger_prefix) {
+        if (matched && matched->reaction.valid && frm_len > 0 && fport == matched->reaction.trigger_fport) {
+            if (payload[frm_idx] == matched->reaction.trigger_prefix) {
                 ESP_LOGI(TAG, "REACTION MATCH: Device '%s' triggered FPort %u (Prefix: 0x%02X)",
                          matched->device_name, fport, matched->reaction.trigger_prefix);
 
@@ -1332,7 +1468,7 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
 
                 /* 3. Enqueue LoRaWAN Downlink with FCntDown = FCntUp from Sensor */
                 uint32_t rx1_ts = now_ms + 980;
-                lora_model_enqueue_downlink(rx_dev_addr, matched->reaction.target_fport, (uint32_t)fcnt,
+                lora_model_enqueue_downlink(rx_dev_addr, matched->reaction.target_fport, fcnt32,
                                             matched->reaction.payload_bytes, matched->reaction.payload_len,
                                             rx1_ts, matched->app_skey, matched->nwk_skey);
             }
@@ -1344,7 +1480,8 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
                 // 1500 ms base delay ensures RX1 downlink is done; max 2800 ms ensures finish before packet 2
                 uint32_t retransmit_delay = 1500 + (esp_random() % 1300);
                 uint32_t retransmit_ts = now_ms + retransmit_delay;
-                lora_model_enqueue_retransmit(rx_dev_addr, fcnt, fport, g_rf_cfg.mesh.broadcast_ttl, &payload[9], frm_len, retransmit_ts);
+                lora_model_enqueue_retransmit(rx_dev_addr, (uint16_t)(fcnt32 & 0xFFFF), fport, g_rf_cfg.mesh.broadcast_ttl,
+                                              &payload[frm_idx], frm_len, retransmit_ts);
             } else if (g_rf_cfg.time_cfg.p2p_sync_enabled) {
                 /* If Retransmit is disabled (TTL=0), send a standalone time broadcast if we have a valid time */
                 uint32_t current_utc = (uint32_t)time(NULL);
