@@ -179,6 +179,28 @@ frames now decode as FPort 85 with full decryption). To verify: FOptsLen 1 / FOp
 in the log, depth values unchanged, P2P from not yet updated nodes (fport 13 + `0x55`) still decoded.
 **Father's node needs this firmware before the JSON cleanup** (drop `fport_config` from `EM500-SWL.json`).
 
+**Points 4–8 (Class A responder) implemented 2026-12-01** (OVERVIEW_DATAFLOW §2a): downlink job per device,
+sent in RX1 of the next direct uplink at uplink end + `rx1_delay_ms` (RxDone polled every 1 ms while a frame
+is on air, TX prepared 100 ms ahead, SetTx at the target), random CLAIM removed, no payload CRC, confirmed
+with ACK check and retries, decoder JSON `"downlink"` profile (missing = Class A defaults, so the SD card
+needs no change), console `lora_dl`. The reaction (`reactions[0]`) now creates such a job (trigger still on
+the old misparse, never matches; reaction schema cleanup together with the JSON cleanup).
+Open from the review: 7 FCntDown policy (from uplink; `fcnt=` to test what the EM500 accepts),
+9 / 10 multi-node coordination → early announcement in the new P2P format (user decision 2026-12-01: announce
+the planned downlink early via P2P instead of a CLAIM inside the 1 s RX1 wait; a node hearing a foreign
+announcement for the same sensor defers to the next uplink), DeviceTimeAns (only after all nodes parse FOpts).
+Test plan: `lora_dl 05975DC9 85 FF28FF confirmed` (read status: ACK + device info uplink), then
+`lora_dl 05975DC9 85 FF035802` (interval 600 s), watch the uplink period, back with `FF032C01` (300 s).
+
+**Neighbour table (user 2026-12-01, with the new P2P format):** `lora_p2p_peer_t` is keyed by the relayed
+sensor DevAddr, P2P frames carry no sender id → two relaying nodes merge into one entry. Needed: node id in
+the new P2P frames, a table per (sensor, node) with the RSSI/SNR at which that node hears the sensor (reported
+by the node) and at which we hear the node, last seen; rename the struct. Archive it (RP2040, per device /
+node) for later analysis of the P2P network (badly placed nodes, weather influence via external data).
+Use: pick the best sender for a downlink ("please send for me" delegation), retransmit coordination.
+The EM500 antenna pattern is unknown (compact two-board sandwich, no visible antenna): receiving a sensor
+does not prove it hears us → ACK of confirmed downlinks / expected answer is the proof per node.
+
 
 Sources: `main/lora/lora_model.c`, `rp2040/src/lorasensors.cpp`, `sdcontent/decoder/EM500-SWL.json`,
 Milesight EM500 manual (Class A, LoRaWAN 1.0.2 / 1.0.3, ABP / OTAA, application port 85 by default) and
@@ -347,6 +369,8 @@ coupled ranges; battery page unchanged incl. cursor.
 ---
 
 ## 4. Backlog
+
+* ESP32 boot: `E (1780) uart: uart_write_bytes(1472): uart driver error` at every boot (seen since 2026-11-29 at least), a UART write before the driver is installed; harmless so far, find the caller.
 
 * Optional beta git tag once section 1 is verified.
 * HA → SenseCAP direction: show HA entities (Fronius Symo GEN24, battery, Wattpilot).

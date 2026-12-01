@@ -406,6 +406,154 @@ static void register_lora_rf_diag(void) {
     ESP_ERROR_CHECK(esp_console_cmd_register(&freq_cmd));
 }
 
+/* ── LoRaWAN downlinks ──────────────────────────────────────────────────── */
+
+/* Hex string ("FF28FF", optional "0x") into bytes; false on odd length, bad digit or overflow */
+static bool parse_hex_bytes(const char *txt, uint8_t *out, size_t max, size_t *len) {
+    if (txt[0] == '0' && (txt[1] == 'x' || txt[1] == 'X')) txt += 2;
+    size_t n = strlen(txt);
+    if (n % 2 != 0 || n / 2 > max) return false;
+    for (size_t i = 0; i < n / 2; i++) {
+        if (!isxdigit((unsigned char)txt[2 * i]) || !isxdigit((unsigned char)txt[2 * i + 1])) return false;
+        char b[3] = { txt[2 * i], txt[2 * i + 1], '\0' };
+        out[i] = (uint8_t)strtoul(b, NULL, 16);
+    }
+    *len = n / 2;
+    return true;
+}
+
+static bool parse_long(const char *txt, long min, long max, long *out) {
+    char *end = NULL;
+    long v = strtol(txt, &end, 0);
+    if (!end || end == txt || *end != '\0' || v < min || v > max) return false;
+    *out = v;
+    return true;
+}
+
+static void lora_dl_usage(void) {
+    printf("Usage:\n"
+           "  lora_dl <device> <fport|-> <hex|-> [options]   queue a downlink; sent in RX1 of the next direct uplink\n"
+           "  lora_dl status                                 log all downlink jobs\n"
+           "  lora_dl cancel <device|all>\n"
+           "  <device>: name from the device JSON or DevAddr in hex; fport '-' = decoder profile, hex '-' = empty\n"
+           "Options (default: decoder JSON \"downlink\" profile):\n"
+           "  confirmed | unconfirmed      confirmed: ACK expected in the next uplink, retried otherwise\n"
+           "  key=app|nwk|none|<32 hex>    FRMPayload key (default: FPort 0 nwk_skey, else app_skey)\n"
+           "  fcnt=<n>                     FCntDown of the first attempt (default: FCnt of the answered uplink)\n"
+           "  retries=<0..10>  delay=<300..15000 ms>  preamble=<6..64>  power=<-9..22 dBm>\n"
+           "  (EU868 868.0-868.6 MHz: max 14 dBm ERP, 1 %% duty cycle)\n"
+           "Examples (Milesight EM500, FPort 85):\n"
+           "  lora_dl 05975DC9 85 FF28FF confirmed      report status (device info)\n"
+           "  lora_dl 05975DC9 85 FF035802              report interval 600 s (u16 LE)\n"
+           "Results: [DL] lines in the log (tag lora_dl).\n");
+}
+
+static int cmd_lora_dl(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "status") == 0) {
+        if (!lora_model_request_downlink_status()) {
+            printf("Busy: the previous downlink request is still being taken over, try again.\n");
+            return 1;
+        }
+        printf("Downlink jobs: see the [DL] lines in the log.\n");
+        return 0;
+    }
+    if (argc >= 2 && strcmp(argv[1], "cancel") == 0) {
+        if (argc < 3) {
+            lora_dl_usage();
+            return 1;
+        }
+        if (!lora_model_request_downlink_cancel(argv[2])) {
+            printf("Busy: the previous downlink request is still being taken over, try again.\n");
+            return 1;
+        }
+        printf("Cancel requested; result in the log.\n");
+        return 0;
+    }
+    if (argc < 4) {
+        lora_dl_usage();
+        return 1;
+    }
+
+    lora_dl_request_t req;
+    lora_model_dl_request_init(&req);
+    strlcpy(req.device, argv[1], sizeof(req.device));
+
+    long v;
+    if (strcmp(argv[2], "-") != 0) {
+        if (!parse_long(argv[2], 0, 255, &v)) {
+            printf("Invalid FPort '%s' (0..255 or '-').\n", argv[2]);
+            return 1;
+        }
+        req.fport = (uint8_t)v;
+        req.fport_set = true;
+    }
+    size_t len = 0;
+    if (strcmp(argv[3], "-") != 0 && !parse_hex_bytes(argv[3], req.payload, LORA_DL_MAX_PAYLOAD, &len)) {
+        printf("Invalid payload '%s' (hex, at most %d bytes).\n", argv[3], LORA_DL_MAX_PAYLOAD);
+        return 1;
+    }
+    req.len = (uint8_t)len;
+
+    for (int i = 4; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "confirmed") == 0) {
+            req.confirmed = 1;
+        } else if (strcmp(a, "unconfirmed") == 0) {
+            req.confirmed = 0;
+        } else if (strncmp(a, "key=", 4) == 0) {
+            const char *k = a + 4;
+            size_t klen = 0;
+            if (strcmp(k, "app") == 0) req.key_mode = LORA_DL_KEY_APP;
+            else if (strcmp(k, "nwk") == 0) req.key_mode = LORA_DL_KEY_NWK;
+            else if (strcmp(k, "none") == 0) req.key_mode = LORA_DL_KEY_NONE;
+            else if (parse_hex_bytes(k, req.key, sizeof(req.key), &klen) && klen == sizeof(req.key)) {
+                req.key_mode = LORA_DL_KEY_CUSTOM;
+            } else {
+                printf("Invalid key '%s' (app, nwk, none or 32 hex digits).\n", k);
+                return 1;
+            }
+        } else if (strncmp(a, "fcnt=", 5) == 0) {
+            char *end = NULL;
+            unsigned long f = strtoul(a + 5, &end, 0);
+            if (!end || end == a + 5 || *end != '\0') {
+                printf("Invalid fcnt '%s'.\n", a + 5);
+                return 1;
+            }
+            req.fcnt_set = true;
+            req.fcnt_down = (uint32_t)f;
+        } else if (strncmp(a, "retries=", 8) == 0 && parse_long(a + 8, 0, 10, &v)) {
+            req.retries = (int16_t)v;
+        } else if (strncmp(a, "delay=", 6) == 0 && parse_long(a + 6, 300, 15000, &v)) {
+            req.rx1_delay_ms = (int32_t)v;
+        } else if (strncmp(a, "preamble=", 9) == 0 && parse_long(a + 9, 6, 64, &v)) {
+            req.preamble = (int16_t)v;
+        } else if (strncmp(a, "power=", 6) == 0 && parse_long(a + 6, -9, 22, &v)) {
+            req.power_dbm = (int16_t)v;
+        } else {
+            printf("Invalid option '%s'.\n", a);
+            lora_dl_usage();
+            return 1;
+        }
+    }
+
+    if (!lora_model_request_downlink(&req)) {
+        printf("Busy: the previous downlink request is still being taken over, try again.\n");
+        return 1;
+    }
+    printf("Downlink requested; result in the log ([DL], tag lora_dl).\n");
+    return 0;
+}
+
+static void register_lora_dl(void) {
+    const esp_console_cmd_t cmd = {
+        .command = "lora_dl",
+        .help    = "Queue a LoRaWAN downlink (sent in RX1 of the next direct uplink), status, cancel",
+        .hint    = "<device> <fport|-> <hex|-> [confirmed] [key=..] [fcnt=..] [retries=..] [delay=..] [preamble=..] [power=..] | status | cancel <device|all>",
+        .func    = &cmd_lora_dl,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&cmd));
+}
+
 /* ── Console REPL Lifecycle ────────────────────────────────────────────── */
 
 int indicator_cmd_init(void) {
@@ -437,6 +585,7 @@ int indicator_cmd_init(void) {
     register_alarm_ack();
     register_lcd_diag();
     register_lora_rf_diag();
+    register_lora_dl();
 
     /* 4. Start UART REPL Driver */
     esp_console_dev_uart_config_t hw_config = ESP_CONSOLE_DEV_UART_CONFIG_DEFAULT();

@@ -15,6 +15,7 @@
 #include "sx126x-board.h"
 #include "debug_log.h"
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <math.h>
 #include "rp2040.h"
@@ -149,6 +150,26 @@ static int16_t  s_noise_ep_max = -200;
  * frame, not the channel. */
 static bool     s_rx_busy = false;
 static uint32_t s_rx_busy_since_ms = 0;
+
+/* Uplink end time for the RX1 downlink: RxDone is seen by the IRQ poll; the event lies between the
+ * previous and the current status read, the estimate is the middle (polled every 1 ms while a frame
+ * is on air). Set by the LoRa task right before the IRQ is dispatched to OnRxDone. */
+static int64_t  s_irq_poll_mid_us = 0;      /* middle of the last IRQ status read */
+static int64_t  s_rxdone_us = 0;            /* estimated end of the frame handed to OnRxDone */
+static uint32_t s_rxdone_window_us = 0;     /* uncertainty of s_rxdone_us (full poll interval) */
+
+/* Timed RX1 transmission of a downlink job (one at a time; owned by the LoRa task) */
+static struct {
+    bool    armed;
+    uint8_t dev_idx;
+    int64_t uplink_end_us;
+    int64_t target_us;
+    uint32_t rxdone_window_us;
+    uint8_t frame[13 + LORA_DL_MAX_PAYLOAD];
+    uint8_t len;
+    uint8_t preamble;
+    int8_t  power_dbm;
+} s_dl_tx;
 
 /* ── Desensitized receiver workaround ──────────────────────────────────────
  * Observed 2026-11-29 / 30 on the user's node: the RSSI suddenly stays ~25 dB above the floor
@@ -440,9 +461,10 @@ static void rf_diag_step(uint32_t now_ms) {
 #if LORA_DESENSE_WORKAROUND
 /* A queued frame becomes due within the given time (a downlink must never wait for the ladder) */
 static bool tx_due_within(uint32_t now_ms, uint32_t window_ms, bool downlink_only) {
+    if (s_dl_tx.armed) return true;   /* an armed RX1 downlink is due within ~1 s */
+    if (downlink_only) return false;
     for (size_t i = 0; i < MAX_TX_QUEUE_SIZE; i++) {
         if (!g_tx_queue[i].valid) continue;
-        if (downlink_only && g_tx_queue[i].msg_type != TX_TYPE_LORAWAN_DOWNLINK) continue;
         if ((int32_t)(g_tx_queue[i].target_timestamp_ms - now_ms) < (int32_t)window_ms) return true;
     }
     return false;
@@ -605,7 +627,8 @@ static void lora_model_task(void *pvParameters) {
         lora_model_update();
         uint32_t dur_us = (uint32_t)(esp_timer_get_time() - start_us);
         if (dur_us > s_rfd.loop_max_us) s_rfd.loop_max_us = dur_us;
-        vTaskDelay(pdMS_TO_TICKS(10));
+        /* Poll every 1 ms while a frame is on air (RxDone time = RX1 reference) or a downlink is armed */
+        vTaskDelay(pdMS_TO_TICKS((s_rx_busy || s_dl_tx.armed) ? 1 : 10));
     }
 }
 
@@ -906,114 +929,518 @@ static bool lorawan_verify_uplink(const lora_device_config_t *dev, lora_device_s
 
 /* ── Public Queue API Implementation ────────────────────────────────────── */
 
-void lora_model_purge_downlink_for_devaddr(uint32_t dev_addr) {
-    for (size_t i = 0; i < MAX_TX_QUEUE_SIZE; i++) {
-        if (g_tx_queue[i].valid && g_tx_queue[i].dev_addr == dev_addr &&
-            g_tx_queue[i].msg_type == TX_TYPE_LORAWAN_DOWNLINK) {
-            
-            if (g_tx_queue[i].is_auto_reaction) {
-                g_tx_queue[i].valid = false;
-                ESP_LOGI(TAG, "PURGED auto-reaction downlink for DevAddr 0x%08lX", (unsigned long)dev_addr);
-            } else {
-                g_tx_queue[i].target_timestamp_ms = 0;
-                ESP_LOGI(TAG, "DEFERRED manual command for DevAddr 0x%08lX to next RX1 window", (unsigned long)dev_addr);
-            }
-        }
-    }
+/* ── LoRaWAN Class A downlink jobs ─────────────────────────────────────────
+ * One job per device (console now, GUI later, decoder reactions). It waits for the next direct
+ * uplink of that sensor and is sent exactly rx1_delay_ms after the uplink end: same frequency and
+ * data rate as the uplink (RX1, RX1DROffset 0), inverted IQ, no payload CRC, no P2P CLAIM and no
+ * random delay (user decision 2026-11-30: the initiating node sends; coordination between nodes
+ * will be an early announcement in the new P2P format). Confirmed jobs check the ACK bit of the
+ * next uplink and retry up to max_retries. The method and its parameters come from the decoder
+ * JSON "downlink" block (LORA_DL_METHOD_*): other vendors / reply schemes get their own method.
+ * Every state change is logged as a "[DL]" line (tag lora_dl) for automated tests. */
+#define LORA_DL_TAG            "lora_dl"
+#define LORA_DL_PREPARE_US     100000  /* TX config + buffer are written this long before the RX1 target */
+#define LORA_DL_SPIN_US        3000    /* the last part of the wait is a busy loop at raised priority */
+#define LORA_DL_SETTX_LEAD_US  500     /* SetTx is issued this early (NSS / SPI go through the IO expander) */
+#define LORA_DL_LATE_US        20000   /* later than this after the target: RX1 missed, not sent */
+#define LORA_DL_MIN_DELAY_MS   300     /* uplink processing + preparation must fit before the target */
+#define LORA_DL_MAX_PROCESSING_US 150000 /* RxDone timestamp older than this when the job is armed: stale */
+#define LORA_DL_MAX_DELAY_MS   15000   /* LoRaWAN RX1 delays are 1..15 s */
+#define LORA_DL_MAX_RETRIES    10
+
+typedef enum { DL_IDLE = 0, DL_WAIT_UPLINK, DL_ARMED, DL_WAIT_ACK } dl_state_t;
+static const char *const k_dl_state_name[] = { "idle", "waiting for uplink", "armed for RX1", "waiting for ACK" };
+static const char *const k_dl_key_name[] = { "default", "app_skey", "nwk_skey", "none", "custom" };
+
+typedef struct {
+    dl_state_t         state;
+    uint32_t           id;
+    uint8_t            fport;
+    uint8_t            len;
+    uint8_t            payload[LORA_DL_MAX_PAYLOAD];
+    lora_dl_key_mode_t key_mode;
+    uint8_t            key[16];
+    bool               confirmed;
+    bool               fcnt_set;
+    uint32_t           fcnt_down;       /* first attempt when fcnt_set */
+    uint8_t            attempts;
+    uint8_t            max_attempts;
+    uint16_t           rx1_delay_ms;
+    uint8_t            preamble;
+    int8_t             power_dbm;
+    bool               reaction;        /* created by a decoder reaction, not by a user */
+    uint32_t           last_fcnt_up;    /* uplink answered by the last attempt */
+    uint32_t           last_fcnt_down;
+} dl_job_t;
+
+static dl_job_t s_dl_job[MAX_LORA_DEVICES];
+static uint32_t s_dl_next_id = 1;
+
+typedef enum { DL_OP_SEND = 1, DL_OP_CANCEL, DL_OP_STATUS } dl_op_t;
+static lora_dl_request_t s_dl_req;
+static dl_op_t           s_dl_req_op;
+static volatile bool     s_dl_req_pending = false;
+
+void lora_model_dl_request_init(lora_dl_request_t *req) {
+    if (!req) return;
+    memset(req, 0, sizeof(*req));
+    req->key_mode = LORA_DL_KEY_DEFAULT;
+    req->confirmed = -1;
+    req->retries = -1;
+    req->rx1_delay_ms = -1;
+    req->preamble = -1;
+    req->power_dbm = LORA_DL_POWER_PROFILE;
 }
 
-bool lora_model_enqueue_downlink(uint32_t dev_addr, uint8_t fport, uint32_t fcnt_down,
-                                 const uint8_t *raw_cmd, size_t cmd_len,
-                                 uint32_t target_ts_ms,
-                                 const uint8_t *app_skey, const uint8_t *nwk_skey) {
-    if (!raw_cmd || cmd_len == 0 || !app_skey || !nwk_skey) return false;
-
-    int slot = -1;
-    for (size_t i = 0; i < MAX_TX_QUEUE_SIZE; i++) {
-        if (!g_tx_queue[i].valid) {
-            slot = (int)i;
-            break;
-        }
+/* Hands a request to the LoRa task (single slot; refused while the previous one is not taken) */
+static bool dl_post(dl_op_t op, const lora_dl_request_t *req, const char *device) {
+    if (__atomic_load_n(&s_dl_req_pending, __ATOMIC_ACQUIRE)) return false;
+    if (req) {
+        s_dl_req = *req;
+    } else {
+        lora_model_dl_request_init(&s_dl_req);
+        if (device) strlcpy(s_dl_req.device, device, sizeof(s_dl_req.device));
     }
-
-    if (slot < 0) {
-        ESP_LOGE(TAG, "TX Queue Full! Cannot enqueue LoRaWAN downlink.");
-        return false;
-    }
-
-    lora_tx_frame_t *frame = &g_tx_queue[slot];
-    memset(frame, 0, sizeof(lora_tx_frame_t));
-
-    /* 1. MHDR (Unconfirmed Data Down) */
-    frame->raw_payload[0] = 0x60;
-
-    /* 2. FHDR: DevAddr (4B) + FCtrl (1B) + FCnt (2B) */
-    memcpy(&frame->raw_payload[1], &dev_addr, 4);
-    frame->raw_payload[5] = 0x00; /* FCtrl */
-    uint16_t fcnt16 = (uint16_t)(fcnt_down & 0xFFFF);
-    memcpy(&frame->raw_payload[6], &fcnt16, 2);
-
-    /* 3. FPort */
-    frame->raw_payload[8] = fport;
-
-    /* 4. Encrypt FRMPayload using AppSKey in Downlink direction (dir = 0x01) */
-    lorawan_cipher_payload(app_skey, dev_addr, 0x01, fcnt_down, raw_cmd, cmd_len, &frame->raw_payload[9]);
-
-    size_t msg_len = 9 + cmd_len;
-
-    /* 5. Calculate MIC using NwkSKey in Downlink direction (dir = 0x01) */
-    uint8_t mic[4];
-    lorawan_calculate_mic(nwk_skey, dev_addr, 0x01, fcnt_down, frame->raw_payload, msg_len, mic);
-    memcpy(&frame->raw_payload[msg_len], mic, 4);
-
-    frame->payload_len = (uint8_t)(msg_len + 4);
-    frame->target_timestamp_ms = target_ts_ms;
-    frame->iq_inverted = true; /* Class A Downlinks use inverted IQ */
-    frame->tx_power_dbm = 14;
-    frame->msg_type = TX_TYPE_LORAWAN_DOWNLINK;
-    frame->dev_addr = dev_addr;
-    frame->trigger_fcnt = fcnt16;
-    frame->is_auto_reaction = true;
-    frame->valid = true;
-
-    ESP_LOGI(TAG, "Enqueued LoRaWAN Downlink for DevAddr 0x%08lX (Target: %lu ms, %u bytes)",
-             (unsigned long)dev_addr, (unsigned long)target_ts_ms, frame->payload_len);
+    s_dl_req_op = op;
+    __atomic_store_n(&s_dl_req_pending, true, __ATOMIC_RELEASE);
     return true;
 }
 
-bool lora_model_enqueue_claim(uint32_t dev_addr, uint32_t target_ts_ms) {
-    int slot = -1;
-    for (size_t i = 0; i < MAX_TX_QUEUE_SIZE; i++) {
-        if (!g_tx_queue[i].valid) {
-            slot = (int)i;
-            break;
-        }
-    }
+bool lora_model_request_downlink(const lora_dl_request_t *req) {
+    return req && dl_post(DL_OP_SEND, req, NULL);
+}
 
-    if (slot < 0) {
-        ESP_LOGE(TAG, "TX Queue Full! Cannot enqueue CLAIM broadcast.");
+bool lora_model_request_downlink_cancel(const char *device) {
+    return device && dl_post(DL_OP_CANCEL, NULL, device);
+}
+
+bool lora_model_request_downlink_status(void) {
+    return dl_post(DL_OP_STATUS, NULL, NULL);
+}
+
+static bool key_is_zero(const uint8_t *k) {
+    static const uint8_t zero_key[16] = {0};
+    return memcmp(k, zero_key, 16) == 0;
+}
+
+/* Device by name (case-insensitive) or DevAddr in hex ("05975DC9" / "0x05975DC9") */
+static int dl_find_device(const char *name) {
+    if (!name || !name[0]) return -1;
+    for (uint8_t i = 0; i < g_device_count; i++) {
+        if (strcasecmp(g_devices[i].device_name, name) == 0) return (int)i;
+    }
+    const char *p = (name[0] == '0' && (name[1] == 'x' || name[1] == 'X')) ? name + 2 : name;
+    char *end = NULL;
+    unsigned long addr = strtoul(p, &end, 16);
+    if (end == p || *end != '\0') return -1;
+    for (uint8_t i = 0; i < g_device_count; i++) {
+        if (g_devices[i].dev_addr == (uint32_t)addr) return (int)i;
+    }
+    return -1;
+}
+
+static int dl_find_device_by_addr(uint32_t dev_addr) {
+    for (uint8_t i = 0; i < g_device_count; i++) {
+        if (g_devices[i].dev_addr == dev_addr) return (int)i;
+    }
+    return -1;
+}
+
+/* Encryption key of a job. NULL + *plain: no encryption; NULL without *plain: key missing (all zero,
+ * never used for AES) */
+static const uint8_t *dl_job_key(const lora_device_config_t *dev, const dl_job_t *j, bool *plain) {
+    *plain = false;
+    const uint8_t *k;
+    switch (j->key_mode) {
+    case LORA_DL_KEY_NONE:   *plain = true; return NULL;
+    case LORA_DL_KEY_CUSTOM: k = j->key; break;
+    case LORA_DL_KEY_NWK:    k = dev->nwk_skey; break;
+    case LORA_DL_KEY_APP:    k = dev->app_skey; break;
+    default:                 k = (j->fport == 0) ? dev->nwk_skey : dev->app_skey; break;
+    }
+    return key_is_zero(k) ? NULL : k;
+}
+
+static void dl_hex(const uint8_t *b, size_t n, char *out, size_t out_size) {
+    size_t o = 0;
+    out[0] = '\0';
+    for (size_t i = 0; i < n && o + 3 <= out_size; i++) {
+        o += (size_t)snprintf(&out[o], out_size - o, "%02X", b[i]);
+    }
+}
+
+/* Time on air of a LoRa frame with the configured SF / BW / CR (Semtech AN1200.13, explicit header) */
+static uint32_t lora_airtime_us(uint8_t len, uint8_t preamble, bool crc) {
+    uint8_t sf = g_rf_cfg.rf_spreading_factor;
+    uint32_t bw_hz = (uint32_t)g_rf_cfg.rf_bandwidth_khz * 1000UL;
+    if (sf < 5 || sf > 12 || bw_hz == 0) return 0;
+    uint8_t cr = g_rf_cfg.rf_coding_rate;
+    if (cr > 4) cr -= 4;
+    if (cr < 1) cr = 1;
+    double tsym_us = (double)(1UL << sf) * 1e6 / (double)bw_hz;
+    int ldro = (tsym_us > 16000.0) ? 1 : 0;
+    int num = 8 * len - 4 * sf + 28 + (crc ? 16 : 0);
+    int den = 4 * (sf - 2 * ldro);
+    int nsym = 8 + ((num > 0) ? ((num + den - 1) / den) * (cr + 4) : 0);
+    return (uint32_t)(((double)preamble + 4.25 + nsym) * tsym_us);
+}
+
+static void dl_disarm_if(int idx) {
+    if (s_dl_tx.armed && s_dl_tx.dev_idx == (uint8_t)idx) s_dl_tx.armed = false;
+}
+
+static bool dl_create_job(const lora_dl_request_t *r, bool reaction) {
+    int idx = dl_find_device(r->device);
+    if (idx < 0) {
+        ESP_LOGW(LORA_DL_TAG, "[DL] refused: unknown device '%s'", r->device);
+        return false;
+    }
+    const lora_device_config_t *dev = &g_devices[idx];
+    const lora_downlink_profile_t *pf = &dev->downlink;
+    if (pf->method != LORA_DL_METHOD_LORAWAN_CLASS_A) {
+        ESP_LOGW(LORA_DL_TAG, "[DL] refused for '%s': its decoder takes no downlinks (method %u)",
+                 dev->device_name, pf->method);
+        return false;
+    }
+    if (key_is_zero(dev->nwk_skey)) {
+        ESP_LOGW(LORA_DL_TAG, "[DL] refused for '%s': no nwk_skey on this node (listener), no MIC possible",
+                 dev->device_name);
+        return false;
+    }
+    if (!r->fport_set && pf->fport == 0) {
+        ESP_LOGW(LORA_DL_TAG, "[DL] refused for '%s': no FPort given and the decoder downlink profile has none",
+                 dev->device_name);
         return false;
     }
 
-    lora_tx_frame_t *frame = &g_tx_queue[slot];
-    memset(frame, 0, sizeof(lora_tx_frame_t));
+    dl_job_t j;
+    memset(&j, 0, sizeof(j));
+    j.fport = r->fport_set ? r->fport : pf->fport;
+    j.len = (r->len <= LORA_DL_MAX_PAYLOAD) ? r->len : LORA_DL_MAX_PAYLOAD;
+    memcpy(j.payload, r->payload, j.len);
+    j.key_mode = r->key_mode;
+    memcpy(j.key, r->key, sizeof(j.key));
+    bool plain;
+    if (!dl_job_key(dev, &j, &plain) && !plain) {
+        ESP_LOGW(LORA_DL_TAG, "[DL] refused for '%s': key %s is missing / all zero",
+                 dev->device_name, k_dl_key_name[j.key_mode]);
+        return false;
+    }
+    j.confirmed = (r->confirmed < 0) ? pf->confirmed : (r->confirmed != 0);
+    j.fcnt_set = r->fcnt_set;
+    j.fcnt_down = r->fcnt_down;
+    int retries = (r->retries < 0) ? pf->max_retries : r->retries;
+    if (retries > LORA_DL_MAX_RETRIES) retries = LORA_DL_MAX_RETRIES;
+    j.max_attempts = j.confirmed ? (uint8_t)(1 + retries) : 1;
+    int32_t delay = (r->rx1_delay_ms < 0) ? (int32_t)pf->rx1_delay_ms : r->rx1_delay_ms;
+    if (delay < LORA_DL_MIN_DELAY_MS || delay > LORA_DL_MAX_DELAY_MS) {
+        ESP_LOGW(LORA_DL_TAG, "[DL] refused for '%s': RX1 delay %ld ms outside %d..%d ms",
+                 dev->device_name, (long)delay, LORA_DL_MIN_DELAY_MS, LORA_DL_MAX_DELAY_MS);
+        return false;
+    }
+    j.rx1_delay_ms = (uint16_t)delay;
+    int pre = (r->preamble < 0) ? pf->preamble_symbols : r->preamble;
+    j.preamble = (uint8_t)((pre < 6) ? 6 : (pre > 64) ? 64 : pre);
+    int pwr = (r->power_dbm == LORA_DL_POWER_PROFILE) ? pf->tx_power_dbm : r->power_dbm;
+    j.power_dbm = (int8_t)((pwr < -9) ? -9 : (pwr > 22) ? 22 : pwr);
+    j.reaction = reaction;
+    j.id = s_dl_next_id++;
+    j.state = DL_WAIT_UPLINK;
 
-    /* P2P CLAIM Header: SyncWord (0x34) + Type 0x01 + DevAddr (4B) */
-    frame->raw_payload[0] = (uint8_t)(g_rf_cfg.sync_word);
-    frame->raw_payload[1] = 0x01; /* MsgType: P2P_CLAIM */
-    memcpy(&frame->raw_payload[2], &dev_addr, 4);
+    dl_job_t *slot = &s_dl_job[idx];
+    if (slot->state != DL_IDLE) {
+        ESP_LOGW(LORA_DL_TAG, "[DL] job %lu for '%s' (%s) replaced by job %lu",
+                 (unsigned long)slot->id, dev->device_name, k_dl_state_name[slot->state], (unsigned long)j.id);
+        dl_disarm_if(idx);
+    }
+    *slot = j;
 
-    frame->payload_len = 6;
-    frame->target_timestamp_ms = target_ts_ms;
-    frame->iq_inverted = false; /* P2P uses normal IQ */
-    frame->tx_power_dbm = 14;
-    frame->msg_type = TX_TYPE_P2P_CLAIM;
-    frame->dev_addr = dev_addr;
-    frame->valid = true;
-
-    ESP_LOGI(TAG, "Enqueued P2P CLAIM for DevAddr 0x%08lX (Target: %lu ms)",
-             (unsigned long)dev_addr, (unsigned long)target_ts_ms);
+    char hex[2 * LORA_DL_MAX_PAYLOAD + 1];
+    dl_hex(j.payload, j.len, hex, sizeof(hex));
+    char fcnt_txt[24];
+    if (j.fcnt_set) snprintf(fcnt_txt, sizeof(fcnt_txt), "%lu", (unsigned long)j.fcnt_down);
+    else strlcpy(fcnt_txt, "from uplink", sizeof(fcnt_txt));
+    ESP_LOGI(LORA_DL_TAG, "[DL] job %lu '%s' (0x%08lX) queued%s: FPort %u, %u bytes %s, %s, key %s, attempts %u, "
+             "RX1 %u ms, preamble %u, %d dBm, FCntDown %s - waiting for the next direct uplink",
+             (unsigned long)j.id, dev->device_name, (unsigned long)dev->dev_addr, reaction ? " by reaction" : "",
+             j.fport, j.len, hex, j.confirmed ? "confirmed" : "unconfirmed", k_dl_key_name[j.key_mode],
+             j.max_attempts, j.rx1_delay_ms, j.preamble, j.power_dbm, fcnt_txt);
     return true;
+}
+
+static void dl_cancel(const char *device) {
+    bool all = (strcasecmp(device, "all") == 0);
+    int only = all ? -1 : dl_find_device(device);
+    if (!all && only < 0) {
+        ESP_LOGW(LORA_DL_TAG, "[DL] cancel: unknown device '%s'", device);
+        return;
+    }
+    unsigned n = 0;
+    for (uint8_t i = 0; i < g_device_count; i++) {
+        if ((!all && i != only) || s_dl_job[i].state == DL_IDLE) continue;
+        ESP_LOGI(LORA_DL_TAG, "[DL] job %lu '%s' cancelled (%s, %u of %u attempts sent)",
+                 (unsigned long)s_dl_job[i].id, g_devices[i].device_name, k_dl_state_name[s_dl_job[i].state],
+                 s_dl_job[i].attempts, s_dl_job[i].max_attempts);
+        dl_disarm_if(i);
+        s_dl_job[i].state = DL_IDLE;
+        n++;
+    }
+    if (n == 0) ESP_LOGI(LORA_DL_TAG, "[DL] cancel '%s': no pending job", device);
+}
+
+static void dl_log_status(void) {
+    unsigned n = 0;
+    for (uint8_t i = 0; i < g_device_count; i++) {
+        const dl_job_t *j = &s_dl_job[i];
+        if (j->state == DL_IDLE) continue;
+        char hex[2 * LORA_DL_MAX_PAYLOAD + 1];
+        dl_hex(j->payload, j->len, hex, sizeof(hex));
+        ESP_LOGI(LORA_DL_TAG, "[DL] job %lu '%s': %s, FPort %u, %s, %s, attempts %u/%u, last uplink FCnt %lu, "
+                 "last FCntDown %lu",
+                 (unsigned long)j->id, g_devices[i].device_name, k_dl_state_name[j->state], j->fport, hex,
+                 j->confirmed ? "confirmed" : "unconfirmed", j->attempts, j->max_attempts,
+                 (unsigned long)j->last_fcnt_up, (unsigned long)j->last_fcnt_down);
+        n++;
+    }
+    if (n == 0) ESP_LOGI(LORA_DL_TAG, "[DL] no downlink jobs");
+}
+
+/* Takes over a console request (LoRa task) */
+static void dl_take_request(void) {
+    if (!__atomic_load_n(&s_dl_req_pending, __ATOMIC_ACQUIRE)) return;
+    lora_dl_request_t req = s_dl_req;
+    dl_op_t op = s_dl_req_op;
+    __atomic_store_n(&s_dl_req_pending, false, __ATOMIC_RELEASE);
+    switch (op) {
+    case DL_OP_SEND:   dl_create_job(&req, false); break;
+    case DL_OP_CANCEL: dl_cancel(req.device); break;
+    case DL_OP_STATUS: dl_log_status(); break;
+    }
+}
+
+/* Decoder reaction matched an uplink: a job answering this very uplink (unless one is pending) */
+static void dl_job_from_reaction(int idx) {
+    const lora_device_config_t *dev = &g_devices[idx];
+    if (s_dl_job[idx].state != DL_IDLE) {
+        ESP_LOGI(LORA_DL_TAG, "[DL] reaction of '%s' skipped: job %lu pending", dev->device_name,
+                 (unsigned long)s_dl_job[idx].id);
+        return;
+    }
+    lora_dl_request_t r;
+    lora_model_dl_request_init(&r);
+    snprintf(r.device, sizeof(r.device), "%08lX", (unsigned long)dev->dev_addr);
+    r.fport = dev->reaction.target_fport;
+    r.fport_set = true;
+    r.len = (dev->reaction.payload_len <= sizeof(dev->reaction.payload_bytes)) ? dev->reaction.payload_len : 0;
+    memcpy(r.payload, dev->reaction.payload_bytes, r.len);
+    r.retries = dev->reaction.max_retries;
+    dl_create_job(&r, true);
+}
+
+/**
+ * @brief A direct uplink of device idx was decoded: evaluates the ACK of a confirmed downlink and
+ *        arms the RX1 answer of a waiting job. mic_ok: the keys are proven for this frame.
+ */
+static void dl_on_uplink(int idx, const lorawan_uplink_hdr_t *h, uint32_t fcnt32, bool mic_ok) {
+    dl_job_t *j = &s_dl_job[idx];
+    const lora_device_config_t *dev = &g_devices[idx];
+    bool ack = (h->fctrl & 0x20) != 0;
+
+    if (j->state == DL_WAIT_ACK) {
+        if (ack) {
+            ESP_LOGI(LORA_DL_TAG, "[DL] job %lu '%s': ACK in uplink FCnt %lu - delivered (attempt %u/%u, FCntDown %lu)",
+                     (unsigned long)j->id, dev->device_name, (unsigned long)fcnt32, j->attempts, j->max_attempts,
+                     (unsigned long)j->last_fcnt_down);
+            j->state = DL_IDLE;
+            return;
+        }
+        ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': no ACK in uplink FCnt %lu (attempt %u/%u)",
+                 (unsigned long)j->id, dev->device_name, (unsigned long)fcnt32, j->attempts, j->max_attempts);
+        if (j->attempts >= j->max_attempts) {
+            ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': FAILED - no ACK after %u attempts",
+                     (unsigned long)j->id, dev->device_name, j->attempts);
+            j->state = DL_IDLE;
+            return;
+        }
+        j->state = DL_WAIT_UPLINK;
+    } else if (ack) {
+        ESP_LOGI(LORA_DL_TAG, "[DL] '%s': uplink FCnt %lu carries an ACK, but no confirmed downlink of this node "
+                 "is pending (answer to another sender?)", dev->device_name, (unsigned long)fcnt32);
+    }
+    if (j->state != DL_WAIT_UPLINK) return;
+
+    if (!mic_ok) {
+        ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': uplink FCnt %lu not MIC-verified - no answer",
+                 (unsigned long)j->id, dev->device_name, (unsigned long)fcnt32);
+        return;
+    }
+    if (s_dl_tx.armed) {
+        ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': another downlink is armed - waits for the next uplink",
+                 (unsigned long)j->id, dev->device_name);
+        return;
+    }
+    if (s_diag_mode == RF_DIAG_SCAN || s_freq_override_hz != 0) {
+        ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': off-channel RF diagnostics active - waits for the next uplink",
+                 (unsigned long)j->id, dev->device_name);
+        return;
+    }
+    int64_t since_end_us = esp_timer_get_time() - s_rxdone_us;
+    if (since_end_us < 0 || since_end_us > LORA_DL_MAX_PROCESSING_US) {
+        ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': uplink end time unknown (%lld ms ago) - waits for the next uplink",
+                 (unsigned long)j->id, dev->device_name, (long long)(since_end_us / 1000));
+        return;
+    }
+    bool plain;
+    const uint8_t *key = dl_job_key(dev, j, &plain);
+    if (!key && !plain) {
+        ESP_LOGE(LORA_DL_TAG, "[DL] job %lu '%s': key %s missing after a config reload - job dropped",
+                 (unsigned long)j->id, dev->device_name, k_dl_key_name[j->key_mode]);
+        j->state = DL_IDLE;
+        return;
+    }
+
+    /* PHYPayload: MHDR | DevAddr | FCtrl | FCnt | FPort | FRMPayload | MIC (LoRaWAN 1.0.x, no FOpts) */
+    uint32_t fcnt_down = j->fcnt_set ? j->fcnt_down + j->attempts : fcnt32;
+    uint8_t *f = s_dl_tx.frame;
+    f[0] = j->confirmed ? 0xA0 : 0x60;                         /* Confirmed / Unconfirmed Data Down */
+    memcpy(&f[1], &dev->dev_addr, 4);
+    f[5] = ((h->mhdr & 0xE0) == LORAWAN_MTYPE_CONF_UP) ? 0x20 : 0x00;  /* ACK a confirmed uplink */
+    uint16_t f16 = (uint16_t)(fcnt_down & 0xFFFF);
+    memcpy(&f[6], &f16, 2);
+    f[8] = j->fport;
+    if (plain) {
+        memcpy(&f[9], j->payload, j->len);
+    } else {
+        lorawan_cipher_payload(key, dev->dev_addr, 0x01, fcnt_down, j->payload, j->len, &f[9]);
+    }
+    size_t msg_len = 9 + j->len;
+    if (!lorawan_calculate_mic(dev->nwk_skey, dev->dev_addr, 0x01, fcnt_down, f, msg_len, &f[msg_len])) {
+        ESP_LOGE(LORA_DL_TAG, "[DL] job %lu '%s': MIC computation failed - waits for the next uplink",
+                 (unsigned long)j->id, dev->device_name);
+        return;
+    }
+    s_dl_tx.len = (uint8_t)(msg_len + 4);
+    s_dl_tx.dev_idx = (uint8_t)idx;
+    s_dl_tx.uplink_end_us = s_rxdone_us;
+    s_dl_tx.rxdone_window_us = s_rxdone_window_us;
+    s_dl_tx.target_us = s_rxdone_us + (int64_t)j->rx1_delay_ms * 1000;
+    s_dl_tx.preamble = j->preamble;
+    s_dl_tx.power_dbm = j->power_dbm;
+    s_dl_tx.armed = true;
+
+    j->attempts++;
+    j->last_fcnt_up = fcnt32;
+    j->last_fcnt_down = fcnt_down;
+    j->state = DL_ARMED;
+
+    char hex[2 * (13 + LORA_DL_MAX_PAYLOAD) + 1];
+    dl_hex(f, s_dl_tx.len, hex, sizeof(hex));
+    ESP_LOGI(LORA_DL_TAG, "[DL] job %lu '%s': attempt %u/%u answers uplink FCnt %lu in RX1 (+%u ms): MHDR 0x%02X, "
+             "FCtrl 0x%02X, FCntDown %lu, FPort %u, %u bytes on air ~%lu ms | %s",
+             (unsigned long)j->id, dev->device_name, j->attempts, j->max_attempts, (unsigned long)fcnt32,
+             j->rx1_delay_ms, f[0], f[5], (unsigned long)fcnt_down, j->fport, s_dl_tx.len,
+             (unsigned long)(lora_airtime_us(s_dl_tx.len, j->preamble, false) / 1000), hex);
+}
+
+/* Uplink of a device with a job arrived only via P2P: no RX1 timing, no FCtrl (ACK) visible */
+static void dl_on_p2p_uplink(int idx, uint16_t fcnt16) {
+    const dl_job_t *j = &s_dl_job[idx];
+    if (j->state != DL_WAIT_UPLINK && j->state != DL_WAIT_ACK) return;
+    ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': uplink FCnt %u received only via P2P - %s",
+             (unsigned long)j->id, g_devices[idx].device_name, fcnt16,
+             (j->state == DL_WAIT_UPLINK) ? "no RX1 answer possible, waiting" : "its ACK bit is not visible");
+}
+
+/* Old firmware sends a CLAIM (type 0x01) before its auto-reaction downlinks: withdraw our answer */
+static void dl_on_foreign_claim(uint32_t dev_addr) {
+    int idx = dl_find_device_by_addr(dev_addr);
+    if (idx < 0 || !s_dl_tx.armed || s_dl_tx.dev_idx != (uint8_t)idx) return;
+    dl_job_t *j = &s_dl_job[idx];
+    s_dl_tx.armed = false;
+    if (j->attempts > 0) j->attempts--;
+    j->state = DL_WAIT_UPLINK;
+    ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': CLAIM of another node for this sensor - RX1 answer withdrawn, "
+             "retried with the next uplink", (unsigned long)j->id, g_devices[idx].device_name);
+}
+
+/**
+ * @brief Sends an armed downlink exactly at its RX1 target (LoRa task). Prepares the radio
+ *        LORA_DL_PREPARE_US ahead (receiver off from then on), waits, then only SetTx is left.
+ */
+static void dl_tx_service(uint32_t now_ms) {
+    if (!s_dl_tx.armed || g_tx_in_progress) return;
+    dl_job_t *j = &s_dl_job[s_dl_tx.dev_idx];
+    const char *name = g_devices[s_dl_tx.dev_idx].device_name;
+    int64_t now = esp_timer_get_time();
+    if (now > s_dl_tx.target_us + LORA_DL_LATE_US) {
+        ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': RX1 missed (%lld ms late) - retried with the next uplink",
+                 (unsigned long)j->id, name, (long long)((now - s_dl_tx.target_us) / 1000));
+        s_dl_tx.armed = false;
+        if (j->state == DL_ARMED) {
+            if (j->attempts > 0) j->attempts--;
+            j->state = DL_WAIT_UPLINK;
+        }
+        return;
+    }
+    if (now < s_dl_tx.target_us - LORA_DL_PREPARE_US) return;
+    if (s_diag_mode == RF_DIAG_SCAN || s_freq_override_hz != 0) {
+        /* tuned to a foreign frequency since the downlink was armed: never send there */
+        ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': off-channel RF diagnostics started - RX1 answer withdrawn, "
+                 "retried with the next uplink", (unsigned long)j->id, name);
+        s_dl_tx.armed = false;
+        if (j->attempts > 0) j->attempts--;
+        j->state = DL_WAIT_UPLINK;
+        return;
+    }
+
+    /* Prepare: the receiver stops here; TxDone brings it back (OnTxDone) */
+    g_tx_in_progress = true;
+    s_tx_start_ms = now_ms;
+    s_rx_busy = false;
+    uint8_t bw_idx = 0;
+    if (g_rf_cfg.rf_bandwidth_khz >= 500) bw_idx = 2;
+    else if (g_rf_cfg.rf_bandwidth_khz >= 250) bw_idx = 1;
+    uint8_t cr = g_rf_cfg.rf_coding_rate;
+    if (cr > 4) cr = cr - 4;
+    Radio.SetTxConfig(MODEM_LORA, s_dl_tx.power_dbm, 0, bw_idx, g_rf_cfg.rf_spreading_factor, cr,
+                      s_dl_tx.preamble, false,
+                      false,       /* LoRaWAN downlinks carry no payload CRC */
+                      0, 0,
+                      true,        /* inverted IQ */
+                      3000);
+    SX126xSetDioIrqParams(IRQ_TX_DONE | IRQ_RX_TX_TIMEOUT, IRQ_TX_DONE | IRQ_RX_TX_TIMEOUT,
+                          IRQ_RADIO_NONE, IRQ_RADIO_NONE);
+    SX126x.PacketParams.Params.LoRa.PayloadLength = s_dl_tx.len;
+    SX126xSetPacketParams(&SX126x.PacketParams);
+    SX126xSetPayload(s_dl_tx.frame, s_dl_tx.len);
+    SX126xSetStandby(STDBY_XOSC);   /* oscillator / TCXO keeps running: SetTx starts without wake-up delay */
+    int64_t prepared_us = esp_timer_get_time();
+
+    /* Wait: sleep in ticks, spin the last LORA_DL_SPIN_US at raised priority */
+    int64_t fire_at = s_dl_tx.target_us - LORA_DL_SETTX_LEAD_US;
+    while (fire_at - esp_timer_get_time() > LORA_DL_SPIN_US) {
+        vTaskDelay(1);
+    }
+    UBaseType_t prio = uxTaskPriorityGet(NULL);
+    vTaskPrioritySet(NULL, configMAX_PRIORITIES - 2);
+    while (esp_timer_get_time() < fire_at) {
+    }
+    int64_t t0 = esp_timer_get_time();
+    SX126xSetTx(0);
+    int64_t t1 = esp_timer_get_time();
+    vTaskPrioritySet(NULL, prio);
+
+    s_dl_tx.armed = false;
+    s_rfd.tx++;
+    j->state = j->confirmed ? DL_WAIT_ACK : DL_IDLE;
+    int64_t at_us = t1 - s_dl_tx.uplink_end_us;
+    ESP_LOGI(LORA_DL_TAG, "[DL] job %lu '%s': TX at uplink end + %lld.%03lld ms (target %u ms, %+lld us; SetTx call "
+             "%lld us, prepared %lld ms ahead, uplink end +-%lu us), airtime %lu ms - %s",
+             (unsigned long)j->id, name, (long long)(at_us / 1000), (long long)(at_us % 1000), j->rx1_delay_ms,
+             (long long)(t1 - s_dl_tx.target_us), (long long)(t1 - t0), (long long)((t1 - prepared_us) / 1000),
+             (unsigned long)(s_dl_tx.rxdone_window_us / 2),
+             (unsigned long)(lora_airtime_us(s_dl_tx.len, s_dl_tx.preamble, false) / 1000),
+             j->confirmed ? "ACK expected in the next uplink" : "unconfirmed, no delivery proof");
 }
 
 bool lora_model_enqueue_retransmit(uint32_t dev_addr, uint16_t fcnt, uint8_t fport,
@@ -1068,7 +1495,6 @@ bool lora_model_enqueue_retransmit(uint32_t dev_addr, uint16_t fcnt, uint8_t fpo
     frame->msg_type = TX_TYPE_P2P_RETRANSMIT;
     frame->dev_addr = dev_addr;
     frame->trigger_fcnt = fcnt;
-    frame->is_auto_reaction = false;
     frame->valid = true;
 
     ESP_LOGI(TAG, "Enqueued P2P RETRANSMIT for DevAddr 0x%08lX (TTL: %u, UTC: %lu, Target: %lu ms, %u bytes)",
@@ -1135,7 +1561,7 @@ static bool enqueue_time_broadcast(uint32_t utc_timestamp) {
     frame->target_timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS + 100 + (esp_random() % 500);
     frame->iq_inverted = false;
     frame->tx_power_dbm = 14;
-    frame->msg_type = TX_TYPE_P2P_RETRANSMIT;
+    frame->msg_type = TX_TYPE_P2P_TIME;
     frame->valid = true;
 
     ESP_LOGI(TAG, "Enqueued Standalone P2P Time Broadcast (UTC: %lu)", (unsigned long)utc_timestamp);
@@ -1168,6 +1594,7 @@ static bool lora_device_can_decrypt(const lora_device_config_t *dev, uint8_t fpo
 
 static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) {
     uint32_t now_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    s_rx_busy = false;   /* also when the RxDone bit was consumed by RadioIrqProcess() itself */
     ESP_LOGI(TAG, "LoRa Packet Received! Size: %u bytes | RSSI: %d dBm | SNR: %d dB", size, rssi, snr);
 
     /* 1. Check for incoming P2P CLAIM broadcast from another display (Type 0x01) */
@@ -1175,9 +1602,9 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
         uint32_t claimed_dev_addr = 0;
         memcpy(&claimed_dev_addr, &payload[2], 4);
         ESP_LOGI(TAG, "P2P CLAIM received from another display for DevAddr: 0x%08lX", (unsigned long)claimed_dev_addr);
-        
-        /* Purge our own pending downlink from queue to avoid collision or double-sending */
-        lora_model_purge_downlink_for_devaddr(claimed_dev_addr);
+
+        /* Sent by old firmware before its auto-reaction downlinks: withdraw our RX1 answer (no double send) */
+        dl_on_foreign_claim(claimed_dev_addr);
         Radio.RxBoosted(0);
         return;
     }
@@ -1266,6 +1693,7 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
         }
         add_duplicate_frame(rx_dev_addr, fcnt);
         s_rfd.p2p++;
+        dl_on_p2p_uplink(matched_idx, fcnt);
 
         /* STEP 3: Decrypt Mesh payload and construct synthetic LoRaWAN frame for RP2040 */
         uint8_t decrypted_tlv[200] = {0};
@@ -1357,6 +1785,7 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
         uint32_t fcnt32 = 0;
         size_t frm_len = 0;
         size_t frm_idx = 0;
+        bool mic_ok = false;
 
         if (matched) {
             if (!lorawan_parse_uplink(payload, size, &hdr)) {
@@ -1387,9 +1816,11 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
             const char *mic_state;
             if (memcmp(matched->nwk_skey, zero_key, 16) == 0) {
                 mic_state = "unchecked (no nwk_skey)";
+                mic_ok = false;
                 fcnt32 = ((uint32_t)st->fcnt_high << 16) | hdr.fcnt16;
             } else if (lorawan_verify_uplink(matched, st, payload, size, hdr.fcnt16, &fcnt32)) {
                 mic_state = "ok";
+                mic_ok = true;
             } else {
                 s_rfd.mic_fail++;
                 if (LORA_UPLINK_MIC_STRICT || st->mic_verified) {
@@ -1453,25 +1884,17 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
             }
         }
 
-        /* Generic JSON-driven reaction evaluation */
-        if (matched && matched->reaction.valid && frm_len > 0 && fport == matched->reaction.trigger_fport) {
-            if (payload[frm_idx] == matched->reaction.trigger_prefix) {
-                ESP_LOGI(TAG, "REACTION MATCH: Device '%s' triggered FPort %u (Prefix: 0x%02X)",
-                         matched->device_name, fport, matched->reaction.trigger_prefix);
+        /* Decoder reaction: answer this uplink in its RX1 window (downlink job, no CLAIM, no random delay) */
+        if (matched && matched->reaction.valid && frm_len > 0 && fport == matched->reaction.trigger_fport &&
+            payload[frm_idx] == matched->reaction.trigger_prefix) {
+            ESP_LOGI(TAG, "REACTION MATCH: Device '%s' triggered FPort %u (Prefix: 0x%02X)",
+                     matched->device_name, fport, matched->reaction.trigger_prefix);
+            dl_job_from_reaction(matched_idx);
+        }
 
-                /* 1. Calculate random CLAIM delay between 30 ms and 700 ms */
-                uint32_t claim_delay = 30 + (esp_random() % 670);
-                uint32_t claim_ts = now_ms + claim_delay;
-
-                /* 2. Enqueue P2P CLAIM broadcast */
-                lora_model_enqueue_claim(rx_dev_addr, claim_ts);
-
-                /* 3. Enqueue LoRaWAN Downlink with FCntDown = FCntUp from Sensor */
-                uint32_t rx1_ts = now_ms + 980;
-                lora_model_enqueue_downlink(rx_dev_addr, matched->reaction.target_fport, fcnt32,
-                                            matched->reaction.payload_bytes, matched->reaction.payload_len,
-                                            rx1_ts, matched->app_skey, matched->nwk_skey);
-            }
+        /* Downlink jobs: ACK of the previous attempt, RX1 answer of a waiting job */
+        if (matched) {
+            dl_on_uplink(matched_idx, &hdr, fcnt32, mic_ok);
         }
 
         /* Enqueue P2P Mesh Retransmit broadcast or Standalone Time Broadcast */
@@ -1531,7 +1954,7 @@ static void OnCadDone(bool channelActivityDetected) {
         ESP_LOGW(TAG, "CAD detected active channel! Deferring P2P transmission.");
         /* Defer pending P2P frame by 50 ms */
         for (size_t i = 0; i < MAX_TX_QUEUE_SIZE; i++) {
-            if (g_tx_queue[i].valid && g_tx_queue[i].msg_type != TX_TYPE_LORAWAN_DOWNLINK) {
+            if (g_tx_queue[i].valid) {
                 g_tx_queue[i].target_timestamp_ms += 50;
             }
         }
@@ -1664,7 +2087,15 @@ void lora_model_update(void) {
          * The register is also polled, because the DIO1 edge goes through the IO expander and can
          * be missed; RadioIrqProcess() reads, clears and dispatches exactly what it handles. */
         extern volatile bool IrqFired;
+        int64_t irq_read_us = esp_timer_get_time();
         uint16_t irq = SX126xGetIrqStatus();
+        int64_t irq_mid_us = (irq_read_us + esp_timer_get_time()) / 2;
+        if (irq & IRQ_RX_DONE) {
+            /* frame end lies between the previous and this status read (RX1 downlink reference) */
+            s_rxdone_us = s_irq_poll_mid_us ? (s_irq_poll_mid_us + irq_mid_us) / 2 : irq_mid_us;
+            s_rxdone_window_us = s_irq_poll_mid_us ? (uint32_t)(irq_mid_us - s_irq_poll_mid_us) : 0;
+        }
+        s_irq_poll_mid_us = irq_mid_us;
         if (irq != 0) {
             /* RadioIrqProcess() clears what it reads, so each set bit here is a new event */
             if (irq & IRQ_PREAMBLE_DETECTED) s_rfd.irq_preamble++;
@@ -1696,6 +2127,13 @@ void lora_model_update(void) {
         }
         if (irq != 0 || IrqFired) {
             IrqFired = true;
+            if (!(irq & IRQ_RX_DONE)) {
+                /* RadioIrqProcess() reads the status again: a RxDone it finds now (seen for direct
+                 * uplinks, DIO1 still flagged) happened between our read and this point */
+                int64_t dispatch_us = esp_timer_get_time();
+                s_rxdone_us = (irq_mid_us + dispatch_us) / 2;
+                s_rxdone_window_us = (uint32_t)(dispatch_us - irq_mid_us);
+            }
             Radio.IrqProcess();
         }
 
@@ -1730,6 +2168,10 @@ void lora_model_update(void) {
             enqueue_time_broadcast(pending_utc);
         }
 
+        /* Downlink jobs: console requests, RX1 transmission of an armed downlink */
+        dl_take_request();
+        dl_tx_service(now_ms);
+
         /* Desensitized receiver: detection result of the 3 s samples, restart ladder */
         desense_poll(now_ms);
 
@@ -1749,38 +2191,15 @@ void lora_model_update(void) {
             }
         }
 
-        /* Process TX Queue if no transmission is active (a running desense ladder yields to a due
-         * downlink inside desense_poll; other frames wait the few hundred ms it takes) */
-        if (!g_tx_in_progress && !desense_active()) {
+        /* Process the P2P TX queue if no transmission is active and no RX1 downlink is armed (it must
+         * not find the radio busy; a running desense ladder yields to it inside desense_poll; other
+         * frames wait the few hundred ms it takes) */
+        if (!g_tx_in_progress && !desense_active() && !s_dl_tx.armed) {
             int selected_idx = -1;
-
-            // Priority 1: Check for time-critical LoRaWAN Downlinks (RX1 slot)
             for (size_t i = 0; i < MAX_TX_QUEUE_SIZE; i++) {
-                if (g_tx_queue[i].valid && g_tx_queue[i].msg_type == TX_TYPE_LORAWAN_DOWNLINK &&
-                    now_ms >= g_tx_queue[i].target_timestamp_ms) {
+                if (g_tx_queue[i].valid && now_ms >= g_tx_queue[i].target_timestamp_ms) {
                     selected_idx = (int)i;
                     break;
-                }
-            }
-
-            // Priority 2: Check for P2P CLAIM announcements
-            if (selected_idx < 0) {
-                for (size_t i = 0; i < MAX_TX_QUEUE_SIZE; i++) {
-                    if (g_tx_queue[i].valid && g_tx_queue[i].msg_type == TX_TYPE_P2P_CLAIM &&
-                        now_ms >= g_tx_queue[i].target_timestamp_ms) {
-                        selected_idx = (int)i;
-                        break;
-                    }
-                }
-            }
-
-            // Priority 3: Regular P2P Retransmits & Time Broadcasts
-            if (selected_idx < 0) {
-                for (size_t i = 0; i < MAX_TX_QUEUE_SIZE; i++) {
-                    if (g_tx_queue[i].valid && now_ms >= g_tx_queue[i].target_timestamp_ms) {
-                        selected_idx = (int)i;
-                        break;
-                    }
                 }
             }
 

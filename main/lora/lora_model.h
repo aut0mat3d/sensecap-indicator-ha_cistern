@@ -42,6 +42,21 @@ typedef struct __attribute__((packed)) {
     bool    valid;           /* Rule active */
 } lora_fport_config_t;
 
+/* Downlink method of a sensor model (decoder JSON "downlink.method"). New vendors / reply schemes get
+ * their own method value and parameters; keep identical to rp2040/src/lorasensors.hpp. */
+#define LORA_DL_METHOD_NONE           0   /* sensor takes no downlinks (decoder: "none") */
+#define LORA_DL_METHOD_LORAWAN_CLASS_A 1  /* reply in RX1 after an uplink (decoder: "lorawan_class_a", default) */
+
+typedef struct __attribute__((packed)) {
+    uint8_t  method;            /* LORA_DL_METHOD_* */
+    uint16_t rx1_delay_ms;      /* RX1 opens this long after the uplink end (LoRaWAN RECEIVE_DELAY1: 1000) */
+    uint8_t  fport;             /* default FPort of the vendor commands (0 = none given) */
+    bool     confirmed;         /* Confirmed Data Down: the sensor sets ACK in its next uplink */
+    uint8_t  preamble_symbols;  /* downlink preamble (LoRaWAN: 8) */
+    int8_t   tx_power_dbm;      /* EU868 868.0-868.6 MHz: max 14 dBm ERP */
+    uint8_t  max_retries;       /* confirmed: further attempts when the ACK is missing */
+} lora_downlink_profile_t;
+
 typedef enum {
     TANK_TYPE_NONE = 0,
     TANK_TYPE_RECTANGLE,
@@ -129,6 +144,7 @@ typedef struct __attribute__((packed)) {
     uint8_t                 limit_count;
     lora_limit_config_t     limits[MAX_DEVICE_LIMITS];
     uint32_t                report_interval_sec; /* Configured sensor transmit interval (device JSON, 60..3600 s); keep layout identical to rp2040/src/lorasensors.hpp */
+    lora_downlink_profile_t downlink;            /* From the decoder JSON "downlink" block */
 } lora_device_config_t;
 
 typedef struct {
@@ -246,14 +262,14 @@ typedef enum {
     LORA_MODE_MESH
 } lora_mode_t;
 
+/* Frames of the TX queue (P2P only; LoRaWAN downlinks use the timed RX1 slot of the downlink jobs) */
 typedef enum {
-    TX_TYPE_LORAWAN_DOWNLINK = 0,
-    TX_TYPE_P2P_CLAIM        = 1,
-    TX_TYPE_P2P_RETRANSMIT   = 2
+    TX_TYPE_P2P_RETRANSMIT   = 2,
+    TX_TYPE_P2P_TIME         = 3
 } lora_tx_type_t;
 
 /**
- * @brief Structure for queued LoRa transmissions.
+ * @brief Structure for queued P2P transmissions.
  */
 typedef struct {
     uint8_t        raw_payload[256];
@@ -261,10 +277,9 @@ typedef struct {
     uint32_t       target_timestamp_ms;
     bool           iq_inverted;
     uint8_t        tx_power_dbm;
-    lora_tx_type_t msg_type;        /* LORAWAN_DOWNLINK, P2P_CLAIM, P2P_RETRANSMIT */
+    lora_tx_type_t msg_type;        /* P2P_RETRANSMIT, P2P_TIME */
     uint32_t       dev_addr;
     uint16_t       trigger_fcnt;
-    bool           is_auto_reaction;
     bool           valid;
 } lora_tx_frame_t;
 
@@ -289,33 +304,6 @@ void lora_model_on_rp2040_device_received(const uint8_t *buf, size_t len);
 void lora_model_update(void);
 
 /**
- * @brief Prepares and enqueues a LoRaWAN Class A Downlink frame (encrypted with AppSKey + MIC).
- * 
- * @param dev_addr Target device network address.
- * @param fport Target FPort (e.g. 85).
- * @param fcnt_down Downlink frame counter.
- * @param raw_cmd Raw command payload bytes (e.g. FF 84 00).
- * @param cmd_len Length of raw command bytes.
- * @param target_ts_ms Target time on air timestamp in milliseconds.
- * @param app_skey 128-bit Application Session Key.
- * @param nwk_skey 128-bit Network Session Key.
- * @return true if successfully enqueued.
- */
-bool lora_model_enqueue_downlink(uint32_t dev_addr, uint8_t fport, uint32_t fcnt_down,
-                                 const uint8_t *raw_cmd, size_t cmd_len,
-                                 uint32_t target_ts_ms,
-                                 const uint8_t *app_skey, const uint8_t *nwk_skey);
-
-/**
- * @brief Prepares and enqueues a P2P CLAIM broadcast packet.
- * 
- * @param dev_addr Target device address claimed by this display.
- * @param target_ts_ms Target time on air timestamp in milliseconds.
- * @return true if successfully enqueued.
- */
-bool lora_model_enqueue_claim(uint32_t dev_addr, uint32_t target_ts_ms);
-
-/**
  * @brief Prepares and enqueues a P2P RETRANSMIT broadcast packet (encrypted raw TLV payload).
  * 
  * @param dev_addr Target sensor device address.
@@ -331,12 +319,51 @@ bool lora_model_enqueue_retransmit(uint32_t dev_addr, uint16_t fcnt, uint8_t fpo
                                    uint8_t ttl, const uint8_t *raw_tlv, size_t tlv_len,
                                    uint32_t target_ts_ms);
 
-/**
- * @brief Purges any pending LoRaWAN Downlink for a specific DevAddr from local TX queue.
- * 
- * @param dev_addr Target DevAddr to purge.
- */
-void lora_model_purge_downlink_for_devaddr(uint32_t dev_addr);
+/* ── LoRaWAN downlinks (console / GUI) ─────────────────────────────────────
+ * A request creates a downlink job for one device; it waits for the next direct uplink of that
+ * sensor and is sent in its RX1 window (no P2P CLAIM, no random delay). Results are logged as
+ * "[DL]" lines (tag lora_dl). Safe to call from any task: the LoRa task takes the request over.
+ * A new job for the same device replaces a pending one. */
+#define LORA_DL_MAX_PAYLOAD 51   /* EU868 DR0-DR2 (SF12-SF10) application payload limit */
+
+typedef enum {
+    LORA_DL_KEY_DEFAULT = 0,   /* FPort 0: NwkSKey, else AppSKey (LoRaWAN) */
+    LORA_DL_KEY_APP,
+    LORA_DL_KEY_NWK,
+    LORA_DL_KEY_NONE,          /* FRMPayload not encrypted (non-standard, experiments) */
+    LORA_DL_KEY_CUSTOM         /* given 128-bit key (experiments) */
+} lora_dl_key_mode_t;
+
+typedef struct {
+    char               device[32];     /* device name (case-insensitive) or DevAddr in hex */
+    uint8_t            fport;
+    bool               fport_set;      /* false: FPort of the decoder downlink profile */
+    uint8_t            payload[LORA_DL_MAX_PAYLOAD];
+    uint8_t            len;
+    lora_dl_key_mode_t key_mode;
+    uint8_t            key[16];        /* LORA_DL_KEY_CUSTOM */
+    int8_t             confirmed;      /* -1: profile, 0: unconfirmed, 1: confirmed */
+    bool               fcnt_set;       /* false: FCntDown = 32-bit FCnt of the answered uplink */
+    uint32_t           fcnt_down;      /* first attempt; each further attempt adds 1 */
+    int16_t            retries;        /* -1: profile */
+    int32_t            rx1_delay_ms;   /* -1: profile */
+    int16_t            preamble;       /* -1: profile */
+    int16_t            power_dbm;      /* LORA_DL_POWER_PROFILE: profile */
+} lora_dl_request_t;
+
+#define LORA_DL_POWER_PROFILE (-128)
+
+/** Initializes a request with "use the profile" for every optional field */
+void lora_model_dl_request_init(lora_dl_request_t *req);
+
+/** Queues a downlink job (false: another console request is still being taken over) */
+bool lora_model_request_downlink(const lora_dl_request_t *req);
+
+/** Cancels the job of a device ("all" for every job) */
+bool lora_model_request_downlink_cancel(const char *device);
+
+/** Logs all downlink jobs */
+bool lora_model_request_downlink_status(void);
 
 /**
  * @brief Requests a Standalone P2P Time Broadcast frame.

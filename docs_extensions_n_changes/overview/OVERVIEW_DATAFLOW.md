@@ -45,11 +45,34 @@ frame is accepted with a warning (wrong `nwk_skey` must not silence a sensor), `
 always drops. No `nwk_skey` → MIC unchecked. `0x36` forwards the frame with its FOpts; P2P retransmits carry
 FPort + FRMPayload only (synthetic frame with FCtrl 0). The duplicate cache and P2P still use FCnt16.
 
+## 2a. LoRaWAN downlink to a sensor (Class A responder)
+
+```
+console lora_dl / GUI (later) / decoder reaction ─► downlink job per device (ESP32 lora_model, one at a time)
+next DIRECT uplink of that sensor (MIC ok) ─► frame built (FCntDown, AppSKey/NwkSKey, MIC) ─► armed for RX1
+uplink end (RxDone, polled every 1 ms while a frame is on air) + rx1_delay_ms ─► SetTx (prepared 100 ms ahead)
+confirmed: next uplink FCtrl.ACK ─► delivered │ no ACK ─► next attempt with that uplink (max_retries)
+```
+* Method and parameters per sensor model: decoder JSON `"downlink"` (`method` `lorawan_class_a` (default when
+  the block is missing) or `none`, `rx1_delay_ms` 1000, `fport`, `confirmed`, `preamble_symbols` 8,
+  `tx_power_dbm` 14, `max_retries` 3), streamed to the ESP32 in `lora_device_config_t.downlink`. Other reply
+  schemes get their own method value.
+* RX1 = uplink frequency and data rate, inverted IQ, **no payload CRC**, FCtrl ACK set for a confirmed uplink.
+  FCntDown = 32-bit FCnt of the answered uplink (monotonic for ABP sensors that talk only to us) unless
+  `fcnt=` is given. No P2P CLAIM and no random delay: the node where the job was created sends; a CLAIM
+  `0x01` of old firmware for the same sensor withdraws an armed answer (retried at the next uplink).
+  Coordination between nodes follows as an early announcement in the new P2P format (NEXT_STEPS).
+* Uplinks that arrive only via P2P cannot be answered (no RX1 timing) and show no ACK (no FCtrl).
+* Log: `[DL]` lines (tag `lora_dl`): queued, attempt / frame hex, `TX at uplink end + X ms (target, error,
+  SetTx call, uplink end uncertainty)`, ACK / no ACK / FAILED, withdrawn, missed.
+* Console: `lora_dl <device> <fport|-> <hex|-> [confirmed|unconfirmed] [key=app|nwk|none|<32 hex>]
+  [fcnt=<n>] [retries=] [delay=] [preamble=] [power=]`, `lora_dl status`, `lora_dl cancel <device|all>`.
+
 ## 3. P2P mesh frame types (first bytes: sync word, type)
 
 | Type | Name | Purpose |
 |---|---|---|
-| `0x01` | P2P_CLAIM | Display claims a device / RX window (6 bytes) |
+| `0x01` | P2P_CLAIM | Sent only by old firmware before its auto-reaction downlinks (6 bytes); received: our armed RX1 answer for that sensor is withdrawn |
 | `0x02` | P2P_RETRANSMIT | Decrypted sensor payload + UTC timestamp (time is applied **before** the duplicate check) |
 | `0x03` | P2P_TIME | Standalone UTC broadcast (8 bytes) |
 

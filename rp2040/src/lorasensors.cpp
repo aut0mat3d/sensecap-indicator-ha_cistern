@@ -359,6 +359,26 @@ static int8_t lorasensors_get_or_load_decoder(SdFat32 &sd, const char* decoder_n
         }
     }
 
+    /* Downlink method of this sensor model. Every LoRaWAN device is at least Class A, so a missing
+     * block means LoRaWAN Class A with the specification defaults (RX1 after 1 s, preamble 8). */
+    JsonObject dl = doc["downlink"];
+    const char *dl_method = dl ? (dl["method"] | "lorawan_class_a") : "lorawan_class_a";
+    if (strcmp(dl_method, "lorawan_class_a") == 0) {
+        dec.downlink.method = LORA_DL_METHOD_LORAWAN_CLASS_A;
+    } else {
+        if (strcmp(dl_method, "none") != 0) {
+            LogSerial.printf("RP2040 Warning: decoder '%s': unknown downlink method '%s' - downlinks disabled\r\n",
+                             dec.name, dl_method);
+        }
+        dec.downlink.method = LORA_DL_METHOD_NONE;
+    }
+    dec.downlink.rx1_delay_ms     = dl ? (uint16_t)(dl["rx1_delay_ms"] | 1000) : 1000;
+    dec.downlink.fport            = dl ? (uint8_t)(dl["fport"] | 0) : 0;
+    dec.downlink.confirmed        = dl ? (dl["confirmed"] | false) : false;
+    dec.downlink.preamble_symbols = dl ? (uint8_t)(dl["preamble_symbols"] | 8) : 8;
+    dec.downlink.tx_power_dbm     = dl ? (int8_t)(dl["tx_power_dbm"] | 14) : 14;
+    dec.downlink.max_retries      = dl ? (uint8_t)(dl["max_retries"] | 3) : 3;
+
     JsonObject commands = doc["commands"];
     if (commands) {
         for (JsonPair kv : commands) {
@@ -879,8 +899,10 @@ bool lorasensors_load_all(SdFat32 &sd) {
                     int8_t dec_idx = lorasensors_get_or_load_decoder(sd, dev.decoder);
                     g_device_decoder_map[target_idx] = dec_idx;
 
+                    memset(&dev.downlink, 0, sizeof(dev.downlink));   /* no decoder: no downlinks */
                     if (dec_idx >= 0 && dec_idx < static_cast<int8_t>(g_decoder_count)) {
                         dev.fport_cfg = g_decoders[dec_idx].fport_cfg;
+                        dev.downlink = g_decoders[dec_idx].downlink;
                     }
 
                     memset(&dev.reaction, 0, sizeof(lora_device_reaction_t));

@@ -131,6 +131,20 @@ typedef struct __attribute__((packed)) {
     bool    valid;
 } lora_device_reaction_t;
 
+/* Downlink method of a sensor model (decoder JSON "downlink.method"); keep identical to main/lora/lora_model.h */
+#define LORA_DL_METHOD_NONE            0   /* "none": the sensor takes no downlinks */
+#define LORA_DL_METHOD_LORAWAN_CLASS_A 1   /* "lorawan_class_a" (default): reply in RX1 after an uplink */
+
+typedef struct __attribute__((packed)) {
+    uint8_t  method;
+    uint16_t rx1_delay_ms;
+    uint8_t  fport;
+    bool     confirmed;
+    uint8_t  preamble_symbols;
+    int8_t   tx_power_dbm;
+    uint8_t  max_retries;
+} lora_downlink_profile_t;
+
 typedef struct __attribute__((packed)) {
     uint8_t fport;
     uint8_t encryption_mode;
@@ -179,6 +193,7 @@ typedef struct __attribute__((packed)) {
     uint8_t                 limit_count;
     lora_limit_config_t     limits[MAX_DEVICE_LIMITS];
     uint32_t                report_interval_sec; /* Configured sensor transmit interval (device JSON, 60..3600 s); keep layout identical to main/lora/lora_model.h */
+    lora_downlink_profile_t downlink;            /* From the decoder JSON "downlink" block */
 } lora_device_config_t;
 
 typedef struct {
@@ -230,6 +245,7 @@ typedef struct {
     lora_reaction_t     reactions[MAX_REACTIONS_PER_DECODER];
     uint8_t             reaction_count;
     lora_fport_config_t fport_cfg;
+    lora_downlink_profile_t downlink;
     bool                valid;
 } lora_decoder_t;
 
