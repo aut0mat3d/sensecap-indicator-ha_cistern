@@ -563,6 +563,49 @@ static int cmd_lora_dl(int argc, char **argv) {
     return 0;
 }
 
+/* Build a valid P2P mesh v2 RETRANSMIT (real shared key) and feed it into this node's RX path, to
+ * test the v2 receive pipeline without a second node. */
+static int cmd_lora_p2p_inject(int argc, char **argv) {
+    if (argc < 7) {
+        printf("Usage: lora_p2p_inject <devaddr_hex> <fcnt32> <fport> <ttl> <fcnt_down> <hex_tlv> [corruptmac]\n"
+               "  Builds a v2 RETRANSMIT with the configured p2p_mesh.aes_key (CTR + CMAC) and injects it\n"
+               "  into the RX path. ttl=1 stays local; ttl>1 also triggers a real on-air re-retransmit.\n"
+               "  'corruptmac' flips the MAC to test rejection.\n"
+               "  Example: lora_p2p_inject 05975DC9 24500 85 1 10005 0377730000\n");
+        return 1;
+    }
+    char *end = NULL;
+    uint32_t dev_addr = strtoul(argv[1], &end, 16);
+    if (!end || *end != '\0') { printf("Invalid devaddr '%s'\n", argv[1]); return 1; }
+    uint32_t fcnt32 = strtoul(argv[2], &end, 0);
+    if (!end || *end != '\0') { printf("Invalid fcnt32 '%s'\n", argv[2]); return 1; }
+    long fport, ttl; unsigned long fcnt_down;
+    if (!parse_long(argv[3], 0, 255, &fport)) { printf("Invalid fport '%s'\n", argv[3]); return 1; }
+    if (!parse_long(argv[4], 1, 15, &ttl)) { printf("Invalid ttl '%s' (1..15)\n", argv[4]); return 1; }
+    fcnt_down = strtoul(argv[5], &end, 0);
+    if (!end || *end != '\0') { printf("Invalid fcnt_down '%s'\n", argv[5]); return 1; }
+    uint8_t tlv[200]; size_t tlv_len = 0;
+    if (!parse_hex_bytes(argv[6], tlv, sizeof(tlv), &tlv_len) || tlv_len == 0) {
+        printf("Invalid hex_tlv '%s'\n", argv[6]);
+        return 1;
+    }
+    bool corrupt = (argc >= 8 && strcmp(argv[7], "corruptmac") == 0);
+    lora_model_test_inject_retransmit(dev_addr, fcnt32, (uint8_t)fport, (uint8_t)ttl,
+                                      (uint32_t)fcnt_down, tlv, tlv_len, corrupt);
+    printf("Injected; result in the log (tag lora_model / lora_dl).\n");
+    return 0;
+}
+
+static void register_lora_p2p_inject(void) {
+    const esp_console_cmd_t cmd = {
+        .command = "lora_p2p_inject",
+        .help    = "Inject a built P2P mesh v2 RETRANSMIT into the RX path (test the v2 receive pipeline)",
+        .hint    = "<devaddr> <fcnt32> <fport> <ttl> <fcnt_down> <hex_tlv> [corruptmac]",
+        .func    = &cmd_lora_p2p_inject,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&cmd));
+}
+
 static void register_lora_dl(void) {
     const esp_console_cmd_t cmd = {
         .command = "lora_dl",
@@ -605,6 +648,7 @@ int indicator_cmd_init(void) {
     register_lcd_diag();
     register_lora_rf_diag();
     register_lora_dl();
+    register_lora_p2p_inject();
 
     /* 4. Start UART REPL Driver */
     esp_console_dev_uart_config_t hw_config = ESP_CONSOLE_DEV_UART_CONFIG_DEFAULT();

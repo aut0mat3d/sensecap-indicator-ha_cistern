@@ -21,6 +21,7 @@
 #include "rp2040.h"
 #include "mbedtls/aes.h"
 #include "mbedtls/cmac.h"
+#include "esp_mac.h"
 #include "alarm/alarm_evaluator.h"
 #include "gui_header.h"
 
@@ -170,6 +171,11 @@ static struct {
     uint8_t preamble;
     int8_t  power_dbm;
 } s_dl_tx;
+
+/* Test frame injection (serial console): a v2 frame built with the real mesh key, fed into the RX
+ * path by the LoRa task so the v2 receive pipeline can be tested without a second node. */
+static uint8_t           s_test_rx_buf[256];
+static volatile uint16_t s_test_rx_len = 0;   /* 0 = nothing pending */
 
 /* ── Desensitized receiver workaround ──────────────────────────────────────
  * Observed 2026-11-29 / 30 on the user's node: the RSSI suddenly stays ~25 dB above the floor
@@ -761,38 +767,6 @@ static void lorawan_cipher_payload(const uint8_t *key, uint32_t dev_addr, uint8_
     size_t num_blocks = (size + 15) / 16;
     for (size_t b = 0; b < num_blocks; b++) {
         block_a[15] = (uint8_t)(b + 1); /* Block Sequence Counter */
-        mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_ENCRYPT, block_a, s_block);
-
-        size_t block_bytes = (size - (b * 16) >= 16) ? 16 : (size - (b * 16));
-        for (size_t i = 0; i < block_bytes; i++) {
-            output[b * 16 + i] = input[b * 16 + i] ^ s_block[i];
-        }
-    }
-
-    mbedtls_aes_free(&aes);
-}
-
-/**
- * @brief P2P Mesh Payload Encryption/Decryption using AES-128 CTR Mode with Mesh Key
- */
-static void lora_mesh_cipher_payload(const uint8_t *key, uint32_t dev_addr, uint16_t fcnt,
-                                     const uint8_t *input, size_t size, uint8_t *output) {
-    if (!key || !input || !output || size == 0) return;
-
-    mbedtls_aes_context aes;
-    mbedtls_aes_init(&aes);
-    mbedtls_aes_setkey_enc(&aes, key, 128);
-
-    uint8_t block_a[16] = {0};
-    uint8_t s_block[16] = {0};
-
-    block_a[0] = 0x4D; /* 'M' for Mesh */
-    memcpy(&block_a[1], &dev_addr, 4);
-    memcpy(&block_a[5], &fcnt, 2);
-
-    size_t num_blocks = (size + 15) / 16;
-    for (size_t b = 0; b < num_blocks; b++) {
-        block_a[15] = (uint8_t)(b + 1);
         mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_ENCRYPT, block_a, s_block);
 
         size_t block_bytes = (size - (b * 16) >= 16) ? 16 : (size - (b * 16));
@@ -1459,7 +1433,9 @@ static void dl_on_p2p_uplink(int idx, uint16_t fcnt16) {
              (j->state == DL_WAIT_UPLINK) ? "no RX1 answer possible, waiting" : "its ACK bit is not visible");
 }
 
-/* Old firmware sends a CLAIM (type 0x01) before its auto-reaction downlinks: withdraw our answer */
+/* Withdraw our armed RX1 answer when another node claims the same sensor. Unused in stage 1 (v2
+ * drops the v1 CLAIM); kept for the v2 DL_ANNOUNCE coordination (OVERVIEW_DATAFLOW §3.2, stage 3). */
+static void dl_on_foreign_claim(uint32_t dev_addr) __attribute__((unused));
 static void dl_on_foreign_claim(uint32_t dev_addr) {
     int idx = dl_find_device_by_addr(dev_addr);
     if (idx < 0 || !s_dl_tx.armed || s_dl_tx.dev_idx != (uint8_t)idx) return;
@@ -1554,10 +1530,129 @@ static void dl_tx_service(uint32_t now_ms) {
              j->confirmed ? "ACK expected in the next uplink" : "unconfirmed, no delivery proof");
 }
 
-bool lora_model_enqueue_retransmit(uint32_t dev_addr, uint16_t fcnt, uint8_t fport,
-                                   uint8_t ttl, const uint8_t *raw_tlv, size_t tlv_len,
+/* ── P2P mesh format v2 (OVERVIEW_DATAFLOW §3.2) ───────────────────────────
+ * One shared key: g_rf_cfg.mesh.aes_key (lora_globals.json p2p_mesh.aes_key). Every v2 frame is
+ * MAC'd (4-byte truncated AES-CMAC) and, for a RETRANSMIT, its TLV is AES-CTR encrypted with that
+ * key. A v2 node ignores v1 frames and vice versa (different first byte). */
+#define P2P_V2_MAGIC        0xC5
+#define P2P_V2_VERSION      0x2
+#define P2P_V2_T_RETRANSMIT 0x1
+#define P2P_V2_T_ANNOUNCE   0x2
+#define P2P_V2_T_TIME       0x3
+#define P2P_V2_T_NEIGHBOUR  0x4
+#define P2P_V2_T_CLAIM      0x5
+#define P2P_V2_HDR_LEN      6
+#define P2P_V2_MAC_LEN      4
+#define P2P_V2_RTX_BODY     20   /* DevAddr(4)+FCnt32(4)+FPort(1)+TTL(1)+UTC(4)+FCntDown(4)+TlvLen(1) = 19; +hdr = 25 offset for TLV */
+
+/* Old firmware's public default mesh key ("JoinTheOpenSourc"): P2P is refused while it is configured */
+static const uint8_t k_p2p_default_key[16] = {
+    0x4A,0x6F,0x69,0x6E,0x54,0x68,0x65,0x4F,0x70,0x65,0x6E,0x53,0x6F,0x75,0x72,0x63 };
+
+/* This node's 16-bit mesh id (SRC). device_id "AUTO" in lora_globals.json → low 16 bits of the MAC. */
+static uint16_t p2p_node_id(void) {
+    static uint16_t id = 0;
+    if (id == 0) {
+        uint8_t mac[6] = {0};
+        esp_read_mac(mac, ESP_MAC_WIFI_STA);
+        id = (uint16_t)((mac[4] << 8) | mac[5]);
+        if (id == 0) id = 1;
+    }
+    return id;
+}
+
+/* The shared mesh key is set and not the public default (else P2P would be unprotected) */
+static bool p2p_key_usable(void) {
+    static const uint8_t zero[16] = {0};
+    if (memcmp(g_rf_cfg.mesh.aes_key, zero, 16) == 0) return false;
+    return memcmp(g_rf_cfg.mesh.aes_key, k_p2p_default_key, 16) != 0;
+}
+
+/* AES-CTR of the TLV with the shared mesh key; nonce from (dev_addr, 32-bit fcnt) → never repeats */
+static void lora_mesh_cipher_v2(const uint8_t *key, uint32_t dev_addr, uint32_t fcnt32,
+                                const uint8_t *input, size_t size, uint8_t *output) {
+    if (!key || !input || !output || size == 0) return;
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+    mbedtls_aes_setkey_enc(&aes, key, 128);
+    uint8_t a[16] = {0}, s[16] = {0};
+    a[0] = 0x4D; /* 'M' for Mesh */
+    memcpy(&a[1], &dev_addr, 4);
+    memcpy(&a[5], &fcnt32, 4);
+    size_t nb = (size + 15) / 16;
+    for (size_t b = 0; b < nb; b++) {
+        a[15] = (uint8_t)(b + 1);
+        mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_ENCRYPT, a, s);
+        size_t n = (size - b * 16 >= 16) ? 16 : (size - b * 16);
+        for (size_t i = 0; i < n; i++) output[b * 16 + i] = input[b * 16 + i] ^ s[i];
+    }
+    mbedtls_aes_free(&aes);
+}
+
+/* 4-byte truncated AES-CMAC over the whole frame (header + body) with the shared mesh key */
+static bool p2p_v2_mac(const uint8_t *key, const uint8_t *buf, size_t len, uint8_t *out4) {
+    const mbedtls_cipher_info_t *ci = mbedtls_cipher_info_from_type(MBEDTLS_CIPHER_AES_128_ECB);
+    uint8_t mac[16] = {0};
+    if (mbedtls_cipher_cmac(ci, key, 128, buf, len, mac) != 0) return false;
+    memcpy(out4, mac, 4);
+    return true;
+}
+
+/* Builds a v2 RETRANSMIT into out (>= 29 + tlv_len bytes); returns the length or 0 on error */
+static size_t p2p_v2_build_retransmit(uint8_t *out, uint32_t dev_addr, uint32_t fcnt32, uint8_t fport,
+                                      uint8_t ttl, uint32_t fcnt_down, uint32_t utc,
+                                      const uint8_t *raw_tlv, size_t tlv_len) {
+    if (tlv_len == 0 || tlv_len > 200) return 0;
+    out[0] = P2P_V2_MAGIC;
+    out[1] = (uint8_t)((P2P_V2_VERSION << 4) | P2P_V2_T_RETRANSMIT);
+    uint16_t src = p2p_node_id();
+    uint16_t net = g_rf_cfg.mesh.network_id;
+    memcpy(&out[2], &src, 2);
+    memcpy(&out[4], &net, 2);
+    memcpy(&out[6], &dev_addr, 4);
+    memcpy(&out[10], &fcnt32, 4);
+    out[14] = fport;
+    out[15] = ttl & 0x0F;
+    memcpy(&out[16], &utc, 4);
+    memcpy(&out[20], &fcnt_down, 4);
+    out[24] = (uint8_t)tlv_len;
+    lora_mesh_cipher_v2(g_rf_cfg.mesh.aes_key, dev_addr, fcnt32, raw_tlv, tlv_len, &out[25]);
+    size_t body_end = 25 + tlv_len;
+    uint8_t mac[4];
+    if (!p2p_v2_mac(g_rf_cfg.mesh.aes_key, out, body_end, mac)) return 0;
+    memcpy(&out[body_end], mac, 4);
+    return body_end + P2P_V2_MAC_LEN;
+}
+
+void lora_model_test_inject_retransmit(uint32_t dev_addr, uint32_t fcnt32, uint8_t fport, uint8_t ttl,
+                                       uint32_t fcnt_down, const uint8_t *tlv, size_t tlv_len, bool corrupt_mac) {
+    if (!tlv || tlv_len == 0 || tlv_len > 200) return;
+    uint8_t buf[256];
+    uint32_t utc = (uint32_t)time(NULL);
+    if (utc < 1700000000) utc = 0;
+    size_t len = p2p_v2_build_retransmit(buf, dev_addr, fcnt32, fport, (ttl == 0) ? 1 : ttl, fcnt_down, utc, tlv, tlv_len);
+    /* ttl is clamped to >=1 only for the frame itself; the caller still passes the wanted ttl above.
+     * (p2p_v2_build_retransmit stores ttl&0x0F; ttl 0 would be meaningless for a retransmit.) */
+    if (len == 0 || len > sizeof(s_test_rx_buf)) {
+        ESP_LOGW(TAG, "[P2P-TEST] build failed (key set? tlv_len %u)", (unsigned)tlv_len);
+        return;
+    }
+    if (corrupt_mac) buf[len - 1] ^= 0xFF;
+    memcpy(s_test_rx_buf, buf, len);
+    s_test_rx_len = (uint16_t)len;   /* set last: the LoRa task reads the buffer once this is non-zero */
+    ESP_LOGI(TAG, "[P2P-TEST] queued a %u-byte v2 RETRANSMIT (DevAddr 0x%08lX, FCnt %lu, TTL %u, FCntDown %lu%s) "
+             "for the RX path", (unsigned)len, (unsigned long)dev_addr, (unsigned long)fcnt32, ttl,
+             (unsigned long)fcnt_down, corrupt_mac ? ", MAC corrupted" : "");
+}
+
+bool lora_model_enqueue_retransmit(uint32_t dev_addr, uint32_t fcnt32, uint8_t fport,
+                                   uint8_t ttl, uint32_t fcnt_down, const uint8_t *raw_tlv, size_t tlv_len,
                                    uint32_t target_ts_ms) {
     if (!raw_tlv || tlv_len == 0 || ttl == 0 || !g_rf_cfg.mesh.enabled) return false;
+    if (!p2p_key_usable()) {
+        ESP_LOGW(TAG, "P2P retransmit refused: p2p_mesh.aes_key is unset or still the public default - set a real key in lora_globals.json");
+        return false;
+    }
 
     int slot = -1;
     for (size_t i = 0; i < MAX_TX_QUEUE_SIZE; i++) {
@@ -1575,41 +1670,30 @@ bool lora_model_enqueue_retransmit(uint32_t dev_addr, uint16_t fcnt, uint8_t fpo
     lora_tx_frame_t *frame = &g_tx_queue[slot];
     memset(frame, 0, sizeof(lora_tx_frame_t));
 
-    /* P2P RETRANSMIT Header (14 Bytes):
-       Byte 0: SyncWord (e.g. 0x34)
-       Byte 1: Type (0x02 = TX_TYPE_P2P_RETRANSMIT)
-       Bytes 2..5: DevAddr (4B)
-       Byte 6: TTL (4 bits)
-       Bytes 7..8: FCnt (2B)
-       Byte 9: FPort (1B)
-       Bytes 10..13: UTC Timestamp (4B)
-    */
-    frame->raw_payload[0] = (uint8_t)(g_rf_cfg.sync_word);
-    frame->raw_payload[1] = 0x02; /* TX_TYPE_P2P_RETRANSMIT */
-    memcpy(&frame->raw_payload[2], &dev_addr, 4);
-    frame->raw_payload[6] = ttl & 0x0F;
-    memcpy(&frame->raw_payload[7], &fcnt, 2);
-    frame->raw_payload[9] = fport;
-
-    /* Insert current UTC timestamp (0 if RTC is not yet synced) */
     uint32_t current_utc = (uint32_t)time(NULL);
     if (current_utc < 1700000000) current_utc = 0;
-    memcpy(&frame->raw_payload[10], &current_utc, 4);
 
-    /* Encrypt raw TLV payload starting at byte 14 using Mesh AES key */
-    lora_mesh_cipher_payload(g_rf_cfg.mesh.aes_key, dev_addr, fcnt, raw_tlv, tlv_len, &frame->raw_payload[14]);
+    size_t len = p2p_v2_build_retransmit(frame->raw_payload, dev_addr, fcnt32, fport, ttl,
+                                         fcnt_down, current_utc, raw_tlv, tlv_len);
+    if (len == 0) {
+        ESP_LOGE(TAG, "P2P v2 retransmit build failed (DevAddr 0x%08lX, %u B TLV)",
+                 (unsigned long)dev_addr, (unsigned)tlv_len);
+        return false;
+    }
 
-    frame->payload_len = (uint8_t)(14 + tlv_len);
+    frame->payload_len = (uint8_t)len;
     frame->target_timestamp_ms = target_ts_ms;
     frame->iq_inverted = false; /* P2P Mesh uses normal IQ */
     frame->tx_power_dbm = 14;
     frame->msg_type = TX_TYPE_P2P_RETRANSMIT;
     frame->dev_addr = dev_addr;
-    frame->trigger_fcnt = fcnt;
+    frame->trigger_fcnt = (uint16_t)(fcnt32 & 0xFFFF);
     frame->valid = true;
 
-    ESP_LOGI(TAG, "Enqueued P2P RETRANSMIT for DevAddr 0x%08lX (TTL: %u, UTC: %lu, Target: %lu ms, %u bytes)",
-             (unsigned long)dev_addr, ttl, (unsigned long)current_utc, (unsigned long)target_ts_ms, frame->payload_len);
+    ESP_LOGI(TAG, "Enqueued P2P v2 RETRANSMIT for DevAddr 0x%08lX (FCnt %lu, TTL %u, FCntDown %lu, UTC %lu, "
+             "Target %lu ms, %u bytes)",
+             (unsigned long)dev_addr, (unsigned long)fcnt32, ttl, (unsigned long)fcnt_down,
+             (unsigned long)current_utc, (unsigned long)target_ts_ms, frame->payload_len);
     return true;
 }
 
@@ -1708,132 +1792,148 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
     s_rx_busy = false;   /* also when the RxDone bit was consumed by RadioIrqProcess() itself */
     ESP_LOGI(TAG, "LoRa Packet Received! Size: %u bytes | RSSI: %d dBm | SNR: %d dB", size, rssi, snr);
 
-    /* 1. Check for incoming P2P CLAIM broadcast from another display (Type 0x01) */
-    if (size == 6 && payload[0] == (uint8_t)(g_rf_cfg.sync_word) && payload[1] == 0x01) {
-        uint32_t claimed_dev_addr = 0;
-        memcpy(&claimed_dev_addr, &payload[2], 4);
-        ESP_LOGI(TAG, "P2P CLAIM received from another display for DevAddr: 0x%08lX", (unsigned long)claimed_dev_addr);
+    /* ── P2P mesh v2 frame (OVERVIEW_DATAFLOW §3.2): MAGIC | ver/type | SRC | NET | body | CMAC ── */
+    if (payload[0] == P2P_V2_MAGIC && size >= P2P_V2_HDR_LEN + P2P_V2_MAC_LEN) {
+        uint8_t ver  = payload[1] >> 4;
+        uint8_t type = payload[1] & 0x0F;
+        uint16_t src = 0, net = 0;
+        memcpy(&src, &payload[2], 2);
+        memcpy(&net, &payload[4], 2);
 
-        /* Sent by old firmware before its auto-reaction downlinks: withdraw our RX1 answer (no double send) */
-        dl_on_foreign_claim(claimed_dev_addr);
-        Radio.RxBoosted(0);
-        return;
-    }
-
-    /* 2. Check for incoming Standalone P2P Time Broadcast (Type 0x03) */
-    if (size == 8 && payload[0] == (uint8_t)(g_rf_cfg.sync_word) && payload[1] == 0x03) {
-        uint16_t net_id = 0;
-        memcpy(&net_id, &payload[2], 2);
-
-        /* Verify matching Mesh Network ID */
-        if (net_id == g_rf_cfg.mesh.network_id) {
-            uint32_t remote_utc = 0;
-            memcpy(&remote_utc, &payload[4], 4);
-
-            /* Synchronize local RTC if time is valid and device is not synced via NTP */
-            if (remote_utc > 1700000000 && !s_time_synced_via_ntp) {
-                extern void time_service_apply_sync(uint32_t utc_sec, uint8_t flag);
-                time_service_apply_sync(remote_utc, 0x01);
-                ESP_LOGI(TAG, "RTC & RP2040 synced via P2P Time: %lu", (unsigned long)remote_utc);
-            }
+        if (ver != P2P_V2_VERSION) {
+            s_rfd.unknown++;
+            ESP_LOGW(TAG, "[P2P] v%u frame from node 0x%04X ignored (this build speaks v%u)", ver, src, P2P_V2_VERSION);
+            Radio.RxBoosted(0); return;
         }
-        Radio.RxBoosted(0);
-        return;
-    }
+        if (net != g_rf_cfg.mesh.network_id) {
+            s_rfd.unknown++;
+            ESP_LOGW(TAG, "[P2P] frame from node 0x%04X dropped (net 0x%04X != 0x%04X)", src, net, g_rf_cfg.mesh.network_id);
+            Radio.RxBoosted(0); return;
+        }
+        if (!p2p_key_usable()) {
+            s_rfd.unknown++;
+            ESP_LOGW(TAG, "[P2P] frame dropped: p2p_mesh.aes_key unset or public default - set a real key in lora_globals.json");
+            Radio.RxBoosted(0); return;
+        }
+        uint8_t rxmac[4];
+        if (!p2p_v2_mac(g_rf_cfg.mesh.aes_key, payload, size - P2P_V2_MAC_LEN, rxmac) ||
+            memcmp(rxmac, &payload[size - P2P_V2_MAC_LEN], 4) != 0) {
+            s_rfd.unknown++;
+            ESP_LOGW(TAG, "[P2P] MAC mismatch from node 0x%04X (type %u, %u B) - forged / corrupted, dropped", src, type, size);
+            Radio.RxBoosted(0); return;
+        }
 
-    /* 3. Check for incoming P2P RETRANSMIT broadcast with piggybacked timestamp (Type 0x02) */
-    if (size >= 14 && payload[0] == (uint8_t)(g_rf_cfg.sync_word) && payload[1] == 0x02) {
-        uint32_t rx_dev_addr = 0;
-        memcpy(&rx_dev_addr, &payload[2], 4);
-        uint8_t ttl = payload[6] & 0x0F;
-        uint16_t fcnt = payload[7] | (payload[8] << 8);
-        uint8_t fport = payload[9];
-        uint32_t remote_utc = 0;
-        memcpy(&remote_utc, &payload[10], 4);
-        size_t tlv_len = size - 14;
+        if (type != P2P_V2_T_RETRANSMIT) {
+            ESP_LOGI(TAG, "[P2P] v2 type %u from node 0x%04X not handled in this build (stage 1)", type, src);
+            Radio.RxBoosted(0); return;
+        }
 
-        /* Clock offset sender - receiver (both valid): shows whether master and listener agree */
+        /* RETRANSMIT body @6: DevAddr(4) FCnt32(4) FPort(1) TTL(1) UTC(4) FCntDown(4) TlvLen(1) TLV(ctr) */
+        if (size < P2P_V2_HDR_LEN + 19 + P2P_V2_MAC_LEN) {
+            s_rfd.unknown++;
+            ESP_LOGW(TAG, "[P2P] RETRANSMIT from node 0x%04X too short (%u B)", src, size);
+            Radio.RxBoosted(0); return;
+        }
+        uint32_t rx_dev_addr = 0, fcnt32 = 0, remote_utc = 0, rx_fcnt_down = 0;
+        memcpy(&rx_dev_addr, &payload[6], 4);
+        memcpy(&fcnt32, &payload[10], 4);
+        uint8_t fport = payload[14];
+        uint8_t ttl   = payload[15] & 0x0F;
+        memcpy(&remote_utc, &payload[16], 4);
+        memcpy(&rx_fcnt_down, &payload[20], 4);
+        uint8_t tlv_len = payload[24];
+        if ((size_t)(P2P_V2_HDR_LEN + 19 + tlv_len + P2P_V2_MAC_LEN) != size) {
+            s_rfd.unknown++;
+            ESP_LOGW(TAG, "[P2P] RETRANSMIT length mismatch (TlvLen %u, size %u)", tlv_len, size);
+            Radio.RxBoosted(0); return;
+        }
+        uint16_t fcnt16 = (uint16_t)(fcnt32 & 0xFFFF);
+
         uint32_t local_utc = (uint32_t)time(NULL);
         long utc_offset = (remote_utc > 1700000000 && local_utc > 1700000000) ? (long)remote_utc - (long)local_utc : 0;
-        ESP_LOGI(TAG, "P2P RETRANSMIT frame received for DevAddr: 0x%08lX (FCnt: %u, TTL: %u, Size: %u, "
-                 "remote UTC %lu, offset %ld s)",
-                 (unsigned long)rx_dev_addr, fcnt, ttl, (unsigned)tlv_len, (unsigned long)remote_utc, utc_offset);
+        ESP_LOGI(TAG, "P2P v2 RETRANSMIT from node 0x%04X for DevAddr 0x%08lX (FCnt %lu, TTL %u, FCntDown %lu, "
+                 "TLV %u, remote UTC %lu, offset %ld s)",
+                 src, (unsigned long)rx_dev_addr, (unsigned long)fcnt32, ttl, (unsigned long)rx_fcnt_down,
+                 tlv_len, (unsigned long)remote_utc, utc_offset);
 
-        /* DevAddr whitelist check: only accept retransmitted frames for known enabled devices */
         int matched_idx = -1;
         for (uint8_t i = 0; i < g_device_count; i++) {
-            if (g_devices[i].enabled && g_devices[i].dev_addr == rx_dev_addr) {
-                matched_idx = (int)i;
-                break;
-            }
+            if (g_devices[i].enabled && g_devices[i].dev_addr == rx_dev_addr) { matched_idx = (int)i; break; }
         }
         if (matched_idx < 0) {
             s_rfd.unknown++;
             ESP_LOGW(TAG, "Ignored P2P RETRANSMIT from unknown DevAddr: 0x%08lX", (unsigned long)rx_dev_addr);
-            Radio.RxBoosted(0);
-            return;
+            Radio.RxBoosted(0); return;
         }
 
-        /* Update device runtime status and record P2P peer activity BEFORE duplicate check */
         lora_device_status_t *st = &s_device_status[matched_idx];
         st->last_seen_ms = now_ms;
         st->last_seen_ts = (uint32_t)time(NULL);
         st->last_rssi = rssi;
         st->last_snr = snr;
-        st->last_fcnt = fcnt;
+        st->last_fcnt = fcnt16;
         st->rx_count++;
         st->is_p2p_relayed = true;
         st->state = LORA_DEV_ST_ONLINE;
 
         _record_p2p_peer(rx_dev_addr, rssi, snr, ttl);
 
-        /* STEP 1: Process timestamp FIRST before evaluating duplicate cache */
+        /* Shared downlink counter: adopt a higher value seen in the mesh (highest wins), persist it */
+        if (rx_fcnt_down > g_devices[matched_idx].fcnt_down) {
+            dl_persist_counter(matched_idx, rx_fcnt_down);
+        }
+
+        /* Apply the piggybacked time before the duplicate check */
         if (remote_utc > 1700000000 && !s_time_synced_via_ntp) {
             extern void time_service_apply_sync(uint32_t utc_sec, uint8_t flag);
             time_service_apply_sync(remote_utc, 0x01);
             ESP_LOGI(TAG, "RTC & RP2040 synced via P2P Time: %lu", (unsigned long)remote_utc);
         }
 
-        /* STEP 2: Anti-looping duplicate telemetry check */
-        if (is_duplicate_frame(rx_dev_addr, fcnt)) {
+        if (is_duplicate_frame(rx_dev_addr, fcnt16)) {
             s_rfd.dup++;
-            ESP_LOGI(TAG, "Duplicate P2P RETRANSMIT telemetry frame discarded (DevAddr: 0x%08lX, FCnt: %u)",
-                     (unsigned long)rx_dev_addr, fcnt);
-            Radio.RxBoosted(0);
-            return;
+            ESP_LOGI(TAG, "Duplicate P2P RETRANSMIT discarded (DevAddr 0x%08lX, FCnt %u)", (unsigned long)rx_dev_addr, fcnt16);
+            Radio.RxBoosted(0); return;
         }
-        add_duplicate_frame(rx_dev_addr, fcnt);
+        add_duplicate_frame(rx_dev_addr, fcnt16);
         s_rfd.p2p++;
-        dl_on_p2p_uplink(matched_idx, fcnt);
+        dl_on_p2p_uplink(matched_idx, fcnt16);
 
-        /* STEP 3: Decrypt Mesh payload and construct synthetic LoRaWAN frame for RP2040 */
         uint8_t decrypted_tlv[200] = {0};
-        if (tlv_len > sizeof(decrypted_tlv)) tlv_len = sizeof(decrypted_tlv);
-        lora_mesh_cipher_payload(g_rf_cfg.mesh.aes_key, rx_dev_addr, fcnt, &payload[14], tlv_len, decrypted_tlv);
+        lora_mesh_cipher_v2(g_rf_cfg.mesh.aes_key, rx_dev_addr, fcnt32, &payload[25], tlv_len, decrypted_tlv);
 
         uint8_t synthetic_frame[256] = {0};
         synthetic_frame[0] = 0x40; /* Unconfirmed Data Up MHDR */
         memcpy(&synthetic_frame[1], &rx_dev_addr, 4);
         synthetic_frame[5] = 0x00;
-        memcpy(&synthetic_frame[6], &fcnt, 2);
+        memcpy(&synthetic_frame[6], &fcnt16, 2);
         synthetic_frame[8] = fport;
         memcpy(&synthetic_frame[9], decrypted_tlv, tlv_len);
         size_t synthetic_len = 9 + tlv_len + 4; /* +4 dummy MIC bytes */
 
-        /* Forward decrypted frame to RP2040 via UART (Cmd 0x36) */
         int ret = rp2040_send_lora_raw_frame(rx_dev_addr, rssi, snr, synthetic_frame, (uint8_t)synthetic_len);
         if (ret > 0) {
-            ESP_LOGI(TAG, "Forwarded decrypted P2P RETRANSMIT frame to RP2040 (DevAddr: 0x%08lX)", (unsigned long)rx_dev_addr);
+            ESP_LOGI(TAG, "Forwarded decrypted P2P RETRANSMIT frame to RP2040 (DevAddr 0x%08lX)", (unsigned long)rx_dev_addr);
         }
 
-        /* Propagate Mesh Frame if TTL > 1 */
+        /* Propagate if TTL > 1 (carries our current shared FCntDown onward) */
         if (g_rf_cfg.mesh.enabled && ttl > 1) {
-            // 1500 ms base delay ensures RX1 downlink is done; max 2800 ms ensures finish before packet 2
             uint32_t retransmit_delay = 1500 + (esp_random() % 1300);
             uint32_t retransmit_ts = now_ms + retransmit_delay;
-            lora_model_enqueue_retransmit(rx_dev_addr, fcnt, fport, ttl - 1, decrypted_tlv, tlv_len, retransmit_ts);
+            lora_model_enqueue_retransmit(rx_dev_addr, fcnt32, fport, ttl - 1,
+                                          g_devices[matched_idx].fcnt_down, decrypted_tlv, tlv_len, retransmit_ts);
         }
 
+        Radio.RxBoosted(0);
+        return;
+    }
+
+    /* Legacy mesh v1 frame (old firmware, first byte = sync word): ignored on purpose during the v2
+     * migration (OVERVIEW_DATAFLOW §3.2). The node relies on direct reception until every node is v2. */
+    if (size >= 2 && payload[0] == (uint8_t)(g_rf_cfg.sync_word) &&
+        (payload[1] == 0x01 || payload[1] == 0x02 || payload[1] == 0x03)) {
+        s_rfd.unknown++;
+        ESP_LOGW(TAG, "[P2P] legacy v1 frame ignored (type 0x%02X) - this node is on mesh format v2", payload[1]);
         Radio.RxBoosted(0);
         return;
     }
@@ -2014,8 +2114,8 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
                 // 1500 ms base delay ensures RX1 downlink is done; max 2800 ms ensures finish before packet 2
                 uint32_t retransmit_delay = 1500 + (esp_random() % 1300);
                 uint32_t retransmit_ts = now_ms + retransmit_delay;
-                lora_model_enqueue_retransmit(rx_dev_addr, (uint16_t)(fcnt32 & 0xFFFF), fport, g_rf_cfg.mesh.broadcast_ttl,
-                                              &payload[frm_idx], frm_len, retransmit_ts);
+                lora_model_enqueue_retransmit(rx_dev_addr, fcnt32, fport, g_rf_cfg.mesh.broadcast_ttl,
+                                              g_devices[matched_idx].fcnt_down, &payload[frm_idx], frm_len, retransmit_ts);
             } else if (g_rf_cfg.time_cfg.p2p_sync_enabled) {
                 /* If Retransmit is disabled (TTL=0), send a standalone time broadcast if we have a valid time */
                 uint32_t current_utc = (uint32_t)time(NULL);
@@ -2282,6 +2382,15 @@ void lora_model_update(void) {
         /* Downlink jobs: console requests, RX1 transmission of an armed downlink */
         dl_take_request();
         dl_tx_service(now_ms);
+
+        /* Test frame injection (serial console): feed a built v2 frame into the RX path from this
+         * task; skip while a real TX / RX is in progress so it never clobbers a live frame */
+        if (s_test_rx_len && !g_tx_in_progress && !s_rx_busy) {
+            uint16_t n = s_test_rx_len;
+            ESP_LOGW(TAG, "[P2P-TEST] injecting a %u-byte frame into the RX path", n);
+            OnRxDone(s_test_rx_buf, n, -80, 8);
+            s_test_rx_len = 0;
+        }
 
         /* Desensitized receiver: detection result of the 3 s samples, restart ladder */
         desense_poll(now_ms);

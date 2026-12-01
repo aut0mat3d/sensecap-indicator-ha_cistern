@@ -181,8 +181,14 @@ measured cause of the P2P losses: 46 of 274 of our retransmits started while a f
 
 ### 3.4 Implementation status
 
-Spec frozen 2026-12-01. Implementation order: (1) v2 header + MAC + RETRANSMIT with FCnt32 and the shared
-FCntDown, replacing the v1 TX/RX paths; (2) NEIGHBOUR beacon + table + RP2040 archive; (3) DL_ANNOUNCE wired
+Spec frozen 2026-12-01. **Stage 1 implemented + flashed 2026-12-01** (ESP32 only): v2 header, 4-byte
+AES-CMAC, RETRANSMIT with FCnt32 CTR nonce and shared FCntDown (highest-wins adoption + persist), v1 TX/RX
+replaced (v1 frames ignored with a log line), public-default `aes_key` refused, node id from MAC. Serial test
+hook `lora_p2p_inject` builds a valid v2 frame and feeds it into the RX path (no second node needed);
+`corruptmac` tests MAC rejection, ttl>1 tests the on-air re-retransmit. **Found during the test: the unit's
+card has no real `p2p_mesh.aes_key`/`network_id` (boot logs NetID 0x4A6F = default), so v2 refuses P2P until
+a real 32-hex key is set in `lora_globals.json` — a required deployment step, not a bug.** Remaining order:
+(2) NEIGHBOUR beacon + table + RP2040 archive; (3) DL_ANNOUNCE wired
 into the downlink jobs (§2a); (4) CLAIM slot protocol; (5) TIME decoupled from SNTP. Packet IDs / structs
 touched are listed in §6. Node id (`SRC`) source: `p2p_mesh.device_id` in `lora_globals.json` (`"AUTO"` = low 16 bits of `esp_read_mac(ESP_MAC_WIFI_STA)`).
 

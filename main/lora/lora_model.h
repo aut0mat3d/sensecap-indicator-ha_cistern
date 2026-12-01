@@ -316,9 +316,18 @@ void lora_model_update(void);
  * @param target_ts_ms Target timestamp in milliseconds.
  * @return true if successfully enqueued.
  */
-bool lora_model_enqueue_retransmit(uint32_t dev_addr, uint16_t fcnt, uint8_t fport,
-                                   uint8_t ttl, const uint8_t *raw_tlv, size_t tlv_len,
+bool lora_model_enqueue_retransmit(uint32_t dev_addr, uint32_t fcnt32, uint8_t fport,
+                                   uint8_t ttl, uint32_t fcnt_down, const uint8_t *raw_tlv, size_t tlv_len,
                                    uint32_t target_ts_ms);
+
+/**
+ * @brief Test hook: build a valid P2P mesh v2 RETRANSMIT (real shared key, CTR + CMAC) and feed it
+ *        into this node's own RX path, so the v2 receive pipeline can be exercised over the serial
+ *        console without a second node. corrupt_mac flips the MAC to test rejection. ttl > 1 also
+ *        triggers an actual on-air re-retransmit (set ttl = 1 to keep it purely local).
+ */
+void lora_model_test_inject_retransmit(uint32_t dev_addr, uint32_t fcnt32, uint8_t fport, uint8_t ttl,
+                                       uint32_t fcnt_down, const uint8_t *tlv, size_t tlv_len, bool corrupt_mac);
 
 /* ── LoRaWAN downlinks (console / GUI) ─────────────────────────────────────
  * A request creates a downlink job for one device; it waits for the next direct uplink of that
