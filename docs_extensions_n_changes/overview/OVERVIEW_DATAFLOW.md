@@ -115,6 +115,26 @@ CTR. A frame whose MAC does not verify, or whose `NET` differs, is counted and d
 a security boundary (16 bits from the MAC; collisions are unlikely for a handful of nodes, and the full MAC
 can travel in a NEIGHBOUR beacon if ever needed).
 
+**Keys and the guest role (decision 2026-12-01).** There is **one shared P2P key** for the whole mesh:
+`p2p_mesh.aes_key` in `config/lora_globals.json`. Whoever has that config / that key may decrypt and
+authenticate the mesh's P2P frames — that is exactly how read access is granted. It is independent of a
+sensor's LoRaWAN session keys (`nwk_skey` / `app_skey`), which live per device in `devices/<name>.json`.
+
+* **Every v2 frame** (all types) is encrypted (the RETRANSMIT TLV) and MAC'd with this single
+  `p2p_mesh.aes_key`. v1 used it too, but with a public default (`"4A6F..."` = "JoinTheOpenSourc") and no
+  MAC, so it was effectively unprotected; v2 adds the CMAC and the default must be refused (see below). The
+  unused per-device `d2d_key` field plays no role in P2P.
+* **The guest** (a neighbour given read-only access) receives `config/lora_globals.json` with the shared
+  `aes_key`, so it can decode P2P retransmits, **plus** a device JSON **without** `nwk_skey` / `app_skey`.
+  Lacking the sensor keys it cannot decrypt direct uplinks, cannot send a downlink and cannot reconfigure
+  the sensor (downlink jobs already refuse without `nwk_skey`). It only reads what the mesh relays.
+* **Key tiers** — master: `nwk_skey` + `app_skey` (per device) + shared `aes_key`; owner's listener node and
+  guest: shared `aes_key` only (+ a device JSON without sensor keys). Master vs. listener/guest differ only
+  by whether the device JSON carries the LoRaWAN keys.
+* **The `aes_key` default must stop being a public constant** (`"4A6F..."`): require it in
+  `lora_globals.json`, and refuse to send / warn-and-drop on receive when it is still that default, the way
+  an all-zero LoRaWAN key is already refused. The sdcontent reference uses a dummy, never a real key.
+
 **Frame types (low nibble of `VER_TYPE`):**
 
 | type | name | body (after the 6-byte header, before the 4-byte MAC) |
@@ -125,8 +145,9 @@ can travel in a NEIGHBOUR beacon if ever needed).
 | `0x4` | NEIGHBOUR | Count(1) · Count × { DevAddr(4) · Rssi(int8) · Snr(int8) } — sensors this node hears directly |
 | `0x5` | CLAIM | DevAddr(4) · FCnt32(4) · Slot(1) — retransmit-slot protocol (§3.3) |
 
-* **RETRANSMIT.** FCnt32 is the full 32-bit uplink counter (resolved via the uplink MIC), so the AES-CTR
-  nonce `(DevAddr, FCnt32)` never repeats. `FCntDown` carries this node's known downlink counter for that
+* **RETRANSMIT.** The TLV is AES-CTR encrypted with the shared `p2p_mesh.aes_key`; FCnt32 is the full 32-bit
+  uplink counter (resolved via the uplink MIC), so the nonce `(DevAddr, FCnt32)` never repeats. `FCntDown`
+  carries this node's known downlink counter for that
   sensor (0 = unknown); every receiver takes the **highest** value it sees as the current counter and
   persists it (§2a), so the per-device counter stays in sync across the mesh without a dedicated message and
   survives one node losing its SD card. UTC is applied before the duplicate check (as in v1).
@@ -160,7 +181,7 @@ measured cause of the P2P losses: 46 of 274 of our retransmits started while a f
 Spec frozen 2026-12-01. Implementation order: (1) v2 header + MAC + RETRANSMIT with FCnt32 and the shared
 FCntDown, replacing the v1 TX/RX paths; (2) NEIGHBOUR beacon + table + RP2040 archive; (3) DL_ANNOUNCE wired
 into the downlink jobs (§2a); (4) CLAIM slot protocol; (5) TIME decoupled from SNTP. Packet IDs / structs
-touched are listed in §6. Node id source: `esp_read_mac(..., ESP_MAC_WIFI_STA)` low 16 bits.
+touched are listed in §6. Node id (`SRC`) source: `p2p_mesh.device_id` in `lora_globals.json` (`"AUTO"` = low 16 bits of `esp_read_mac(ESP_MAC_WIFI_STA)`).
 
 ## 4. Live telemetry on the ESP32
 
