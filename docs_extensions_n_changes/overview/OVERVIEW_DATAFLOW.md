@@ -124,10 +124,13 @@ sensor's LoRaWAN session keys (`nwk_skey` / `app_skey`), which live per device i
   `p2p_mesh.aes_key`. v1 used it too, but with a public default (`"4A6F..."` = "JoinTheOpenSourc") and no
   MAC, so it was effectively unprotected; v2 adds the CMAC and the default must be refused (see below). The
   unused per-device `d2d_key` field plays no role in P2P.
-* **The guest** (a neighbour given read-only access) receives `config/lora_globals.json` with the shared
-  `aes_key`, so it can decode P2P retransmits, **plus** a device JSON **without** `nwk_skey` / `app_skey`.
-  Lacking the sensor keys it cannot decrypt direct uplinks, cannot send a downlink and cannot reconfigure
-  the sensor (downlink jobs already refuse without `nwk_skey`). It only reads what the mesh relays.
+* **The guest** (a neighbour given read-only access) receives the **same `config/lora_globals.json`**
+  unchanged — it holds no sensor secrets, only the shared `aes_key` (which the guest needs) plus the RF /
+  `network_id` parameters it needs to receive anyway; `device_id: "AUTO"` makes the guest derive its own
+  node id from its own MAC. No trimmed guest copy is needed. The guest additionally gets a device JSON
+  **without** `nwk_skey` / `app_skey`. Lacking the sensor keys it cannot decrypt direct uplinks, cannot send
+  a downlink and cannot reconfigure the sensor (downlink jobs already refuse without `nwk_skey`). It only
+  reads what the mesh relays. Sensor secrets live solely in `devices/*.json`, never in `lora_globals.json`.
 * **Key tiers** — master: `nwk_skey` + `app_skey` (per device) + shared `aes_key`; owner's listener node and
   guest: shared `aes_key` only (+ a device JSON without sensor keys). Master vs. listener/guest differ only
   by whether the device JSON carries the LoRaWAN keys.
