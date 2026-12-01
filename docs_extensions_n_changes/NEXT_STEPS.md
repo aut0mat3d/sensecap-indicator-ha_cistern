@@ -198,14 +198,24 @@ no ACK, ignored. Same with `fcnt=10000`: **accepted** – the sensor sent an ext
 downlink (FCnt 24422, FCtrl 0x20 = ACK, no FOpts, depth only). → The EM500 enforces LoRaWAN 1.0.2
 MAX_FCNT_GAP (16384): its FCntDown was < 10000 (never got an accepted downlink before, or reset), 24418 was
 too far ahead. Its FCntDown is now 10000 → "from uplink" (24.4k) is within the gap again.
-**Open (FCntDown policy):** FCntUp as FCntDown only works while FCntUp − last accepted FCntDown < 16384 (a
-downlink at least every ~57 days at 5 min). Proposal: remember the last ACKed FCntDown per device (NVS / device
-JSON), send last + 1; without a known value (new node / lost) fall back to probing (FCntUp, then −16000 steps)
-with confirmed downlinks. With several nodes the sensor's counter is shared → part of the P2P announcement.
+**FCntDown policy (user decision 2026-12-01, to implement):** this node keeps its own downlink counter per
+device (last used / ACKed), persisted on the SD card (LittleFS), sent as last + 1. It travels in every P2P
+retransmit (new format); the highest value seen in the network wins and becomes the current value. Only when
+2 attempts get no ACK, guessing starts (confirmed probes in 16000 steps, then climbing to the wanted value).
 Extra uplinks (ACK carrier 2 s after a regular one) must not disturb the report interval learner.
 FF28FF ("report_status") gave no device-info channels (`FF 01/09/0A/16/0F`), neither in the ACK uplink nor in
 the next regular one (09:56, which came 2.2 s later than the old 300.4 s raster: the extra uplink shifts
-the schedule). Device info probably only after a reboot (`FF10FF`, user memory) – not tried (remote sensor).
+the schedule). **Reboot test 10:26 (`FF10FF`, fcnt=10001, retries=0):** accepted, the EM500 restarted. 14 s later the device
+info uplink (FCnt 24430, 31 bytes: `FF0B FF` power-on, IPSO version, SN 612605975DC94029, HW 0x1002, FW 0x1101),
+5 s later battery + depth (FCnt 24431, no FOpts), then a new 5 min raster. **The uplink FCnt continues over a
+reboot** (non-volatile). The ACK of the reboot command never comes (lost by the restart): for a reboot the
+device-info uplink is the proof, not the ACK. **EM500: device info only after a reboot** (FF28FF does not send
+it) – the GUI "read sensor details" must reboot the sensor (decoder JSON needs a way to say so).
+**FCntDown over a reboot (10:41–11:06):** `fcnt=1` and `fcnt=2` (confirmed FF28FF) after the reboot: no ACK;
+`fcnt=10002`: ACK at once (extra uplink 1.2 s later). → **The EM500 keeps its downlink counter over a reboot
+too** (now 10002). Both counters are non-volatile; only a factory reset / new ABP session could reset them.
+**Gemini-era "other port" explained:** the EM500 sends some frames with FOpts `0D` and some without; the old
+parser read "FPort 13" for the first and the real FPort 85 for the second.
 
 **Neighbour table (user 2026-12-01, with the new P2P format):** `lora_p2p_peer_t` is keyed by the relayed
 sensor DevAddr, P2P frames carry no sender id → two relaying nodes merge into one entry. Needed: node id in
