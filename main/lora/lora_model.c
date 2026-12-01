@@ -1545,10 +1545,6 @@ static void dl_tx_service(uint32_t now_ms) {
 #define P2P_V2_MAC_LEN      4
 #define P2P_V2_RTX_BODY     20   /* DevAddr(4)+FCnt32(4)+FPort(1)+TTL(1)+UTC(4)+FCntDown(4)+TlvLen(1) = 19; +hdr = 25 offset for TLV */
 
-/* Old firmware's public default mesh key ("JoinTheOpenSourc"): P2P is refused while it is configured */
-static const uint8_t k_p2p_default_key[16] = {
-    0x4A,0x6F,0x69,0x6E,0x54,0x68,0x65,0x4F,0x70,0x65,0x6E,0x53,0x6F,0x75,0x72,0x63 };
-
 /* This node's 16-bit mesh id (SRC). device_id "AUTO" in lora_globals.json → low 16 bits of the MAC. */
 static uint16_t p2p_node_id(void) {
     static uint16_t id = 0;
@@ -1559,13 +1555,6 @@ static uint16_t p2p_node_id(void) {
         if (id == 0) id = 1;
     }
     return id;
-}
-
-/* The shared mesh key is set and not the public default (else P2P would be unprotected) */
-static bool p2p_key_usable(void) {
-    static const uint8_t zero[16] = {0};
-    if (memcmp(g_rf_cfg.mesh.aes_key, zero, 16) == 0) return false;
-    return memcmp(g_rf_cfg.mesh.aes_key, k_p2p_default_key, 16) != 0;
 }
 
 /* AES-CTR of the TLV with the shared mesh key; nonce from (dev_addr, 32-bit fcnt) → never repeats */
@@ -1649,10 +1638,6 @@ bool lora_model_enqueue_retransmit(uint32_t dev_addr, uint32_t fcnt32, uint8_t f
                                    uint8_t ttl, uint32_t fcnt_down, const uint8_t *raw_tlv, size_t tlv_len,
                                    uint32_t target_ts_ms) {
     if (!raw_tlv || tlv_len == 0 || ttl == 0 || !g_rf_cfg.mesh.enabled) return false;
-    if (!p2p_key_usable()) {
-        ESP_LOGW(TAG, "P2P retransmit refused: p2p_mesh.aes_key is unset or still the public default - set a real key in lora_globals.json");
-        return false;
-    }
 
     int slot = -1;
     for (size_t i = 0; i < MAX_TX_QUEUE_SIZE; i++) {
@@ -1808,11 +1793,6 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
         if (net != g_rf_cfg.mesh.network_id) {
             s_rfd.unknown++;
             ESP_LOGW(TAG, "[P2P] frame from node 0x%04X dropped (net 0x%04X != 0x%04X)", src, net, g_rf_cfg.mesh.network_id);
-            Radio.RxBoosted(0); return;
-        }
-        if (!p2p_key_usable()) {
-            s_rfd.unknown++;
-            ESP_LOGW(TAG, "[P2P] frame dropped: p2p_mesh.aes_key unset or public default - set a real key in lora_globals.json");
             Radio.RxBoosted(0); return;
         }
         uint8_t rxmac[4];

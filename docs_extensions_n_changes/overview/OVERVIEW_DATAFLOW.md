@@ -134,9 +134,11 @@ sensor's LoRaWAN session keys (`nwk_skey` / `app_skey`), which live per device i
 * **Key tiers** — master: `nwk_skey` + `app_skey` (per device) + shared `aes_key`; owner's listener node and
   guest: shared `aes_key` only (+ a device JSON without sensor keys). Master vs. listener/guest differ only
   by whether the device JSON carries the LoRaWAN keys.
-* **The `aes_key` default must stop being a public constant** (`"4A6F..."`): require it in
-  `lora_globals.json`, and refuse to send / warn-and-drop on receive when it is still that default, the way
-  an all-zero LoRaWAN key is already refused. The sdcontent reference uses a dummy, never a real key.
+* **The `aes_key` is the user's responsibility** (decision 2026-12-01): the Seeed fallback is the public
+  constant `"4A6F..."` = "JoinTheOpenSource", and the sdcontent / examples use obvious placeholders. The
+  firmware does **not** block or warn on a weak / default key — a user who wants to run the default may
+  (their own risk); P2P is gated only by `p2p_mesh.enabled`. Change the key (and `network_id`) to a real
+  secret before real deployment, on every mesh node alike.
 
 **Frame types (low nibble of `VER_TYPE`):**
 
@@ -183,11 +185,13 @@ measured cause of the P2P losses: 46 of 274 of our retransmits started while a f
 
 Spec frozen 2026-12-01. **Stage 1 implemented + flashed 2026-12-01** (ESP32 only): v2 header, 4-byte
 AES-CMAC, RETRANSMIT with FCnt32 CTR nonce and shared FCntDown (highest-wins adoption + persist), v1 TX/RX
-replaced (v1 frames ignored with a log line), public-default `aes_key` refused, node id from MAC. Serial test
+replaced (v1 frames ignored with a log line), node id from MAC (a weak / default `aes_key` is the user's
+own risk, not blocked). Serial test
 hook `lora_p2p_inject` builds a valid v2 frame and feeds it into the RX path (no second node needed);
 `corruptmac` tests MAC rejection, ttl>1 tests the on-air re-retransmit. **Found during the test: the unit's
-card has no real `p2p_mesh.aes_key`/`network_id` (boot logs NetID 0x4A6F = default), so v2 refuses P2P until
-a real 32-hex key is set in `lora_globals.json` — a required deployment step, not a bug.** Remaining order:
+card still had the public-default `aes_key` / NetID 0x4A6F ("JoinTheOpenSource"); the user set a real random
+key + NetID (kept in `SDbackup/config/lora_globals.json`, git-ignored). The default is no longer blocked —
+it is the user's choice (see above).** Remaining order:
 (2) NEIGHBOUR beacon + table + RP2040 archive; (3) DL_ANNOUNCE wired
 into the downlink jobs (§2a); (4) CLAIM slot protocol; (5) TIME decoupled from SNTP. Packet IDs / structs
 touched are listed in §6. Node id (`SRC`) source: `p2p_mesh.device_id` in `lora_globals.json` (`"AUTO"` = low 16 bits of `esp_read_mac(ESP_MAC_WIFI_STA)`).
