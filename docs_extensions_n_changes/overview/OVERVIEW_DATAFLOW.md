@@ -77,13 +77,90 @@ confirmed: next uplink FCtrl.ACK ─► delivered │ no ACK ─► next attempt
 * Console: `lora_dl <device> <fport|-> <hex|-> [confirmed|unconfirmed] [key=app|nwk|none|<32 hex>]
   [fcnt=<n>] [retries=] [delay=] [preamble=] [power=]`, `lora_dl status`, `lora_dl cancel <device|all>`.
 
-## 3. P2P mesh frame types (first bytes: sync word, type)
+## 3. P2P mesh frame types
 
-| Type | Name | Purpose |
+### 3.1 Legacy format v1 (first byte = sync word 0x34, byte 1 = type)
+
+| Type | Name | Layout | Purpose |
+|---|---|---|---|
+| `0x01` | P2P_CLAIM | `34 01` + DevAddr(4) = 6 B | Old firmware before its auto-reaction downlinks; a v2 node withdraws an armed RX1 answer for that sensor |
+| `0x02` | P2P_RETRANSMIT | `34 02` + DevAddr(4) + TTL(1) + FCnt16(2) + FPort(1) + UTC(4) + CTR(TLV) | Decrypted sensor payload + UTC (applied before the duplicate check) |
+| `0x03` | P2P_TIME | `34 03` + NetId(2) + UTC(4) = 8 B | Standalone UTC broadcast |
+
+Weaknesses that v2 fixes: no version field; no sender identity (two relays of one sensor are
+indistinguishable — see the misnamed `lora_p2p_peer_t`); 16-bit FCnt → AES-CTR nonce `(DevAddr,FCnt16)`
+repeats after the wrap; no authentication (CTR without a MAC → any frame on the channel is trusted); the
+downlink counter is not shared between nodes; coordination is a random CLAIM inside the 1 s RX1 window.
+
+### 3.2 Format v2 (planned 2026-12-01; spec frozen here before implementation)
+
+**Breaks interop on purpose** (user decision 2026-12-01): a v2 node ignores v1 frames and vice versa (the
+first byte differs), so a mixed mesh simply stops relaying between generations until every node is updated —
+accepted. The father's node (old firmware) must be reflashed; until then this node receives no P2P
+retransmits (it has direct reception), which is fine.
+
+**Common header (every v2 frame), little-endian:**
+
+| off | size | field | notes |
+|---|---|---|---|
+| 0 | 1 | `MAGIC` = `0xC5` | not `0x34`, so v1 ⇄ v2 reject each other with no misparse |
+| 1 | 1 | `VER_TYPE` | high nibble = version (`0x2`), low nibble = frame type (below) |
+| 2 | 2 | `SRC` | low 16 bits of this node's id (from the ESP32 base MAC); identifies the sender in the mesh |
+| 4 | 2 | `NET` | mesh `network_id` (frames of a foreign net are dropped) |
+| 6 | … | body | per type; only the sensor TLV of a RETRANSMIT is encrypted |
+| −4 | 4 | `MAC` | first 4 bytes of AES-CMAC(mesh_key) over bytes `[0 .. len-5]` (header + body) |
+
+The `MAC` authenticates every v2 frame (origin within the mesh + integrity), replacing v1's unauthenticated
+CTR. A frame whose MAC does not verify, or whose `NET` differs, is counted and dropped. `SRC` is a label, not
+a security boundary (16 bits from the MAC; collisions are unlikely for a handful of nodes, and the full MAC
+can travel in a NEIGHBOUR beacon if ever needed).
+
+**Frame types (low nibble of `VER_TYPE`):**
+
+| type | name | body (after the 6-byte header, before the 4-byte MAC) |
 |---|---|---|
-| `0x01` | P2P_CLAIM | Sent only by old firmware before its auto-reaction downlinks (6 bytes); received: our armed RX1 answer for that sensor is withdrawn |
-| `0x02` | P2P_RETRANSMIT | Decrypted sensor payload + UTC timestamp (time is applied **before** the duplicate check) |
-| `0x03` | P2P_TIME | Standalone UTC broadcast (8 bytes) |
+| `0x1` | RETRANSMIT | DevAddr(4) · FCnt32(4) · FPort(1) · TTL(1) · UTC(4) · FCntDown(4) · TlvLen(1) · TLV(TlvLen, **AES-CTR**) |
+| `0x2` | DL_ANNOUNCE | DevAddr(4) · Prio(1) · TtlSec(2) — "I intend a downlink to this sensor" |
+| `0x3` | TIME | UTC(4) · Src(1: 0 = SNTP, 1 = relayed) |
+| `0x4` | NEIGHBOUR | Count(1) · Count × { DevAddr(4) · Rssi(int8) · Snr(int8) } — sensors this node hears directly |
+| `0x5` | CLAIM | DevAddr(4) · FCnt32(4) · Slot(1) — retransmit-slot protocol (§3.3) |
+
+* **RETRANSMIT.** FCnt32 is the full 32-bit uplink counter (resolved via the uplink MIC), so the AES-CTR
+  nonce `(DevAddr, FCnt32)` never repeats. `FCntDown` carries this node's known downlink counter for that
+  sensor (0 = unknown); every receiver takes the **highest** value it sees as the current counter and
+  persists it (§2a), so the per-device counter stays in sync across the mesh without a dedicated message and
+  survives one node losing its SD card. UTC is applied before the duplicate check (as in v1).
+* **DL_ANNOUNCE.** Sent as soon as a node queues a downlink for a sensor (there is ~1 min until the next
+  uplink, plenty of time). A node hearing an announce for the same DevAddr holds its own downlink back to a
+  later uplink; ties break by `Prio` (random), then lower `SRC`. This replaces the v1 in-window CLAIM (the
+  1 s RX1 window is too short for a reliable CLAIM — measured: a 6-byte CLAIM is ≈ 250 ms at SF10). The
+  initiating node still sends the downlink itself (user decision); delegation ("please send for me", best
+  RSSI/SNR to the sensor from the NEIGHBOUR table) is a later extension.
+* **TIME.** Decoupled from SNTP: a node schedules it into a free gap computed from the observed RX cycles of
+  sensors and peers, skips it when a RETRANSMIT already carried UTC within the last hour, and uses an odd
+  fallback period (≈ 3611 s) so two nodes do not lock step.
+* **NEIGHBOUR.** Lets every node learn, per (sensor, node), the RSSI/SNR at which that node hears the sensor
+  — the neighbour table (rename `lora_p2p_peer_t`). Receiving a sensor does not prove it hears us, so this
+  plus the ACK of confirmed downlinks tells which node is best placed to reach a given sensor. Archive it
+  (RP2040, per device/node) for later analysis of the mesh.
+
+### 3.3 Retransmit slot protocol (CLAIM, user design)
+
+Window = the shortest sensor interval (today 60 s) minus the uplink overhead of other sensors; it must hold
+2 CLAIMs + n retransmits. A slot = one CLAIM on air + its reception + evaluation (≈ 400 ms at SF10/BW125).
+1. pick a random slot; 2. listen — no foreign CLAIM for this DevAddr/FCnt, no sensor frame, noise floor
+plausible; 3. send CLAIM (type `0x5`); 4. wait another random slot, re-check the floor; 5. send a second
+CLAIM (the first may be lost); 6. send the RETRANSMIT. A node that hears a foreign CLAIM for the same
+DevAddr/FCnt holds off and drops its own retransmit once the claimed frame arrives (sends after a timeout if
+it never does). A and B win alternately (fairness), so direct-reception duplicates no longer collide (the
+measured cause of the P2P losses: 46 of 274 of our retransmits started while a frame was being received).
+
+### 3.4 Implementation status
+
+Spec frozen 2026-12-01. Implementation order: (1) v2 header + MAC + RETRANSMIT with FCnt32 and the shared
+FCntDown, replacing the v1 TX/RX paths; (2) NEIGHBOUR beacon + table + RP2040 archive; (3) DL_ANNOUNCE wired
+into the downlink jobs (§2a); (4) CLAIM slot protocol; (5) TIME decoupled from SNTP. Packet IDs / structs
+touched are listed in §6. Node id source: `esp_read_mac(..., ESP_MAC_WIFI_STA)` low 16 bits.
 
 ## 4. Live telemetry on the ESP32
 

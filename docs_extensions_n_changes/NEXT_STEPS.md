@@ -157,7 +157,7 @@ Must stay extensible: other manufacturers may use other reply methods / windows 
 reference: `~/Zisterne/milesight_decoders/SensorDecoders/em-series/em500-swl/`, manual
 `~/Zisterne/MIL_EM5-SL54846W_MAN-EN.pdf`; SX1262 datasheet `~/Zisterne/SX1262_datasheet.pdf`).
 
-Retransmit coordination (user design, discussed 2026-11-30, not implemented):
+Retransmit coordination (user design; **frozen as P2P format v2 in OVERVIEW_DATAFLOW §3.2/§3.3, 2026-12-01, implementation pending**):
 1. pick a random slot (slot = one CLAIM on air + reception + evaluation, ~400 ms at SF10 / BW125);
 2. listen: no CLAIM of another node, no sensor frame, noise floor fits the site;
 3. send CLAIM (type, DevAddr, FCnt, sender id; new P2P type so old firmware ignores it);
