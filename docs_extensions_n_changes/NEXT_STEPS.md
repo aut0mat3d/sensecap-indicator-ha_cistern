@@ -110,7 +110,7 @@ a **crystal** (XTA/XTB). In TCXO mode the SX1262 expects a clipped sine on XTA a
 log confirms TCXO mode is active: `busy max 9 ms` only right after a TX (= 7.8 ms TCXO start delay on the
 STDBY_RC → RX transition), `errors 0x0020` (XOSC_START_ERR) after every boot. No fallback mode is set, so
 every TX ends in STDBY_RC = oscillator restart, which is exactly what ended the desense episode at 04:42:52.
-**Resolved the same day:** Seeed upstream (SenseCAP_Indicator_ESP32 55d1df47 / 38854d0a, 2025-01) supports
+**Clock configuration corrected the same day (desense NOT resolved by it, see the 24 h result below):** Seeed upstream (SenseCAP_Indicator_ESP32 55d1df47 / 38854d0a, 2025-01) supports
 two board variants: PCA9535 IO11 pulled up = TCXO supplied by DIO3 at **2.4 V**, else crystal (trim 16).
 Our fork is based on the 2024 code without that detection, and 9296aa5 forced TCXO mode at **1.8 V**.
 The user's node reports `SX1262 clock: TCXO (auto: expander IO11 high in 5 of 5 reads)`: its TCXO was
@@ -131,6 +131,24 @@ OVERVIEW_ESP32 RF diagnostics): restart ladder 1 RX restart → 2 STDBY_XOSC →
 restart) → 4 calibration, each step logged; TCXO mode unchanged on purpose so the result stays clean.
 Check: `grep -h "desense" ~/sensecap_logs/esp32_*.log`. Afterwards: `RxBoosted` off as a separate
 experiment (costs ~3 dB; P2P margin from the father's node is only 1–4 dB).
+
+**24 h result after the clock fix (2026-11-30 11:04 → 2026-12-01 08:05, user's node, no reboot):**
+* Reception: 252 of 252 sensor frames (FCnt 24149..24400), no gap, no substitute value in the archive
+  (user saw no grey bar). 251 direct, 1 only via P2P. P2P from the father's node arrived for only 131
+  (52 %): 46 of our 274 retransmits started while a frame was being received (collision, §2 CLAIM design).
+* Desense still occurs: 7 episodes (15:10, 19:19, 19:21, 19:50, 20:16 ×2, 20:19), none overnight, same
+  signature as before (RSSI −74..−73 dBm, rx gain 0x96, xta 0x2F, errors 0x0000, chip mode RX). Not
+  triggered by our own TX/RX (last activity 60–70 s before onset). Ladder counters `cleared 0/6/1/0`:
+  step 1 (SetRx only) never helps, step 2 (`RadioStandby` = STDBY_RC on TCXO boards + RX config) clears
+  6, step 3 one (20:16:03, re-occurred 9 s later). Each episode is ended ≈ 10 s after onset (3 samples
+  à 3 s + 0.3 s ladder), so no frame was lost. Before the fix: 4 long hangs in ~12 h (16 min, 30 s, 3 min,
+  7 min) → the rate did not drop; the 1.8 V TCXO supply was a wrong configuration but **not** the cause.
+  The state survives a new SetRx but not a standby (oscillator / PLL / front end reset); trigger looks
+  external (evening cluster, but also 04:36 the night before with the TV off). Root cause open.
+  → `LORA_DESENSE_WORKAROUND` stays enabled; it is effective and must go to the father's node as well.
+* Noise / SNR (hourly medians): night with 1.8 V floor −98 dBm, direct −91 dBm, SNR +4 dB; night with
+  2.4 V floor −96 dBm, direct −90 dBm, SNR +3 dB; daytime (both) floor −95..−97 dBm, SNR 0..+2 dB.
+  ≈ 1 dB SNR difference at night, inside the scatter; A/B test of the TCXO voltage not needed for now.
 
 **Downlink to the sensor (user, 2026-11-30):** the reply with a parametrization must go out in an exact
 time frame after the sensor uplink: no CLAIM and no random time before it. Today a random CLAIM `0x01`
