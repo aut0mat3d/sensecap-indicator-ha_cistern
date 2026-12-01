@@ -947,6 +947,15 @@ static bool lorawan_verify_uplink(const lora_device_config_t *dev, lora_device_s
 #define LORA_DL_MAX_PROCESSING_US 150000 /* RxDone timestamp older than this when the job is armed: stale */
 #define LORA_DL_MAX_DELAY_MS   15000   /* LoRaWAN RX1 delays are 1..15 s */
 #define LORA_DL_MAX_RETRIES    10
+/* Counter search (only after 2 confirmed attempts with our stored counter got no ACK, e.g. a lost
+ * counter after an SD swap). A candidate is accepted by the sensor iff sensor < C <= sensor + 16383
+ * (LoRaWAN MAX_FCNT_GAP). Spacing 16000 (< 16384) guarantees the first candidate above the sensor
+ * lands; each candidate is tried twice to tolerate one radio loss. Values are full 32 bit. The
+ * search never moves the sensor's counter by more than one gap, so it cannot lock the device out. */
+#define LORA_DL_GUESS_AFTER    2        /* normal-phase failures before the search starts */
+#define LORA_DL_GUESS_SPACING  16000UL
+#define LORA_DL_GUESS_TRIES    2        /* sends per candidate */
+#define LORA_DL_GUESS_MAX      1000000UL /* give up above this (≈ 62 candidates); then alert the user */
 
 typedef enum { DL_IDLE = 0, DL_WAIT_UPLINK, DL_ARMED, DL_WAIT_ACK } dl_state_t;
 static const char *const k_dl_state_name[] = { "idle", "waiting for uplink", "armed for RX1", "waiting for ACK" };
@@ -961,22 +970,26 @@ typedef struct {
     lora_dl_key_mode_t key_mode;
     uint8_t            key[16];
     bool               confirmed;
-    bool               fcnt_set;
-    uint32_t           fcnt_down;       /* first attempt when fcnt_set */
-    uint8_t            attempts;
+    bool               fcnt16;          /* device tracks FCntDown as 16 bit only (decoder flag) */
+    uint8_t            attempts;        /* normal-phase attempts with use_fcnt (stored + 1) */
     uint8_t            max_attempts;
+    uint32_t           use_fcnt;        /* FCntDown of the normal phase; reused across retries so a repeat re-ACKs */
+    bool               guess_enabled;   /* allowed to search for the sensor's counter after 2 failures */
+    bool               guessing;        /* in the counter-search phase */
+    uint32_t           guess_val;       /* current candidate */
+    uint8_t            guess_tries;     /* attempts at the current candidate (tolerates one radio loss) */
     uint16_t           rx1_delay_ms;
     uint8_t            preamble;
     int8_t             power_dbm;
     bool               reaction;        /* created by a decoder reaction, not by a user */
     uint32_t           last_fcnt_up;    /* uplink answered by the last attempt */
-    uint32_t           last_fcnt_down;
+    uint32_t           last_fcnt_down;  /* FCntDown actually put on air last */
 } dl_job_t;
 
 static dl_job_t s_dl_job[MAX_LORA_DEVICES];
 static uint32_t s_dl_next_id = 1;
 
-typedef enum { DL_OP_SEND = 1, DL_OP_CANCEL, DL_OP_STATUS } dl_op_t;
+typedef enum { DL_OP_SEND = 1, DL_OP_CANCEL, DL_OP_STATUS, DL_OP_SETCOUNTER } dl_op_t;
 static lora_dl_request_t s_dl_req;
 static dl_op_t           s_dl_req_op;
 static volatile bool     s_dl_req_pending = false;
@@ -986,6 +999,7 @@ void lora_model_dl_request_init(lora_dl_request_t *req) {
     memset(req, 0, sizeof(*req));
     req->key_mode = LORA_DL_KEY_DEFAULT;
     req->confirmed = -1;
+    req->guess = -1;
     req->retries = -1;
     req->rx1_delay_ms = -1;
     req->preamble = -1;
@@ -1016,6 +1030,16 @@ bool lora_model_request_downlink_cancel(const char *device) {
 
 bool lora_model_request_downlink_status(void) {
     return dl_post(DL_OP_STATUS, NULL, NULL);
+}
+
+bool lora_model_request_downlink_setcounter(const char *device, uint32_t fcnt_down) {
+    if (!device) return false;
+    lora_dl_request_t req;
+    lora_model_dl_request_init(&req);
+    strlcpy(req.device, device, sizeof(req.device));
+    req.fcnt_set = true;
+    req.fcnt_down = fcnt_down;
+    return dl_post(DL_OP_SETCOUNTER, &req, NULL);
 }
 
 static bool key_is_zero(const uint8_t *k) {
@@ -1127,8 +1151,17 @@ static bool dl_create_job(const lora_dl_request_t *r, bool reaction) {
         return false;
     }
     j.confirmed = (r->confirmed < 0) ? pf->confirmed : (r->confirmed != 0);
-    j.fcnt_set = r->fcnt_set;
-    j.fcnt_down = r->fcnt_down;
+    j.fcnt16 = pf->fcnt16;
+    /* FCntDown of this job: an explicit fcnt= wins (and disables the search); otherwise our own
+     * stored counter + 1. The value is reused across the normal retries so a repeat re-ACKs. */
+    if (r->fcnt_set) {
+        j.use_fcnt = r->fcnt_down;
+        j.guess_enabled = false;
+    } else {
+        j.use_fcnt = dev->fcnt_down + 1;
+        j.guess_enabled = j.confirmed && (r->guess != 0);
+    }
+    if (j.fcnt16) j.use_fcnt &= 0xFFFF;
     int retries = (r->retries < 0) ? pf->max_retries : r->retries;
     if (retries > LORA_DL_MAX_RETRIES) retries = LORA_DL_MAX_RETRIES;
     j.max_attempts = j.confirmed ? (uint8_t)(1 + retries) : 1;
@@ -1157,14 +1190,13 @@ static bool dl_create_job(const lora_dl_request_t *r, bool reaction) {
 
     char hex[2 * LORA_DL_MAX_PAYLOAD + 1];
     dl_hex(j.payload, j.len, hex, sizeof(hex));
-    char fcnt_txt[24];
-    if (j.fcnt_set) snprintf(fcnt_txt, sizeof(fcnt_txt), "%lu", (unsigned long)j.fcnt_down);
-    else strlcpy(fcnt_txt, "from uplink", sizeof(fcnt_txt));
     ESP_LOGI(LORA_DL_TAG, "[DL] job %lu '%s' (0x%08lX) queued%s: FPort %u, %u bytes %s, %s, key %s, attempts %u, "
-             "RX1 %u ms, preamble %u, %d dBm, FCntDown %s - waiting for the next direct uplink",
+             "RX1 %u ms, preamble %u, %d dBm, FCntDown %lu (stored %lu%s)%s - waiting for the next direct uplink",
              (unsigned long)j.id, dev->device_name, (unsigned long)dev->dev_addr, reaction ? " by reaction" : "",
              j.fport, j.len, hex, j.confirmed ? "confirmed" : "unconfirmed", k_dl_key_name[j.key_mode],
-             j.max_attempts, j.rx1_delay_ms, j.preamble, j.power_dbm, fcnt_txt);
+             j.max_attempts, j.rx1_delay_ms, j.preamble, j.power_dbm, (unsigned long)j.use_fcnt,
+             (unsigned long)dev->fcnt_down, j.fcnt16 ? ", 16-bit" : "",
+             j.guess_enabled ? ", counter search on 2 failures" : "");
     return true;
 }
 
@@ -1215,6 +1247,23 @@ static void dl_take_request(void) {
     case DL_OP_SEND:   dl_create_job(&req, false); break;
     case DL_OP_CANCEL: dl_cancel(req.device); break;
     case DL_OP_STATUS: dl_log_status(); break;
+    case DL_OP_SETCOUNTER: {
+        int idx = dl_find_device(req.device);
+        if (idx < 0) {
+            ESP_LOGW(LORA_DL_TAG, "[DL] fcntset: unknown device '%s'", req.device);
+            break;
+        }
+        lora_device_config_t *dev = &g_devices[idx];
+        dev->fcnt_down = req.fcnt_down;   /* explicit set (forces the value, up or down) */
+        if (rp2040_send_set_fcnt_down(dev->dev_addr, req.fcnt_down) == 0) {
+            ESP_LOGI(LORA_DL_TAG, "[DL] '%s': downlink counter set to %lu and persisted to SD",
+                     dev->device_name, (unsigned long)req.fcnt_down);
+        } else {
+            ESP_LOGW(LORA_DL_TAG, "[DL] '%s': counter set to %lu in RAM, SD persist failed",
+                     dev->device_name, (unsigned long)req.fcnt_down);
+        }
+        break;
+    }
     }
 }
 
@@ -1237,6 +1286,59 @@ static void dl_job_from_reaction(int idx) {
     dl_create_job(&r, true);
 }
 
+/* Persist this device's downlink counter (highest wins) to the SD card via the RP2040, so it
+ * survives a reboot. Each sensor has its own counter. */
+static void dl_persist_counter(int idx, uint32_t fcnt_down) {
+    lora_device_config_t *dev = &g_devices[idx];
+    uint32_t v = dev->downlink.fcnt16 ? fcnt_down : (fcnt_down > dev->fcnt_down ? fcnt_down : dev->fcnt_down);
+    if (v == dev->fcnt_down) return;
+    dev->fcnt_down = v;
+    if (rp2040_send_set_fcnt_down(dev->dev_addr, v) == 0) {
+        ESP_LOGI(LORA_DL_TAG, "[DL] '%s': stored downlink counter %lu (persisted to SD)",
+                 dev->device_name, (unsigned long)v);
+    } else {
+        ESP_LOGW(LORA_DL_TAG, "[DL] '%s': could not persist downlink counter %lu to SD",
+                 dev->device_name, (unsigned long)v);
+    }
+}
+
+/* After a no-ACK: decide whether to retry (true) or give the job up (false). Starts / advances the
+ * counter search when enabled. */
+static bool dl_after_noack(dl_job_t *j, const lora_device_config_t *dev) {
+    if (!j->guessing) {
+        if (j->guess_enabled && j->attempts >= LORA_DL_GUESS_AFTER) {
+            j->guessing = true;
+            j->guess_val = ((dev->fcnt_down / LORA_DL_GUESS_SPACING) + 1) * LORA_DL_GUESS_SPACING;
+            j->guess_tries = 0;
+            ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': %u attempts with the stored counter got no ACK - "
+                     "starting counter search at %lu (step %lu, %u tries each, ceiling %lu)",
+                     (unsigned long)j->id, dev->device_name, j->attempts, (unsigned long)j->guess_val,
+                     LORA_DL_GUESS_SPACING, LORA_DL_GUESS_TRIES,
+                     dev->downlink.fcnt16 ? 65535UL : LORA_DL_GUESS_MAX);
+            return true;
+        }
+        if (j->attempts >= j->max_attempts) {
+            ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': FAILED - no ACK after %u attempts",
+                     (unsigned long)j->id, dev->device_name, j->attempts);
+            return false;
+        }
+        return true;
+    }
+    /* Already searching: next candidate after LORA_DL_GUESS_TRIES sends at the current one */
+    if (++j->guess_tries >= LORA_DL_GUESS_TRIES) {
+        j->guess_val += LORA_DL_GUESS_SPACING;
+        j->guess_tries = 0;
+        uint32_t ceiling = dev->downlink.fcnt16 ? 65535UL : LORA_DL_GUESS_MAX;
+        if (j->guess_val > ceiling) {
+            ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': FAILED - counter search reached the ceiling %lu with no ACK. "
+                     "The sensor likely needs a factory reset / ToolBox to reset its downlink counter.",
+                     (unsigned long)j->id, dev->device_name, (unsigned long)ceiling);
+            return false;
+        }
+    }
+    return true;
+}
+
 /**
  * @brief A direct uplink of device idx was decoded: evaluates the ACK of a confirmed downlink and
  *        arms the RX1 answer of a waiting job. mic_ok: the keys are proven for this frame.
@@ -1248,17 +1350,17 @@ static void dl_on_uplink(int idx, const lorawan_uplink_hdr_t *h, uint32_t fcnt32
 
     if (j->state == DL_WAIT_ACK) {
         if (ack) {
-            ESP_LOGI(LORA_DL_TAG, "[DL] job %lu '%s': ACK in uplink FCnt %lu - delivered (attempt %u/%u, FCntDown %lu)",
-                     (unsigned long)j->id, dev->device_name, (unsigned long)fcnt32, j->attempts, j->max_attempts,
-                     (unsigned long)j->last_fcnt_down);
+            ESP_LOGI(LORA_DL_TAG, "[DL] job %lu '%s': ACK in uplink FCnt %lu - delivered (FCntDown %lu%s)",
+                     (unsigned long)j->id, dev->device_name, (unsigned long)fcnt32,
+                     (unsigned long)j->last_fcnt_down, j->guessing ? ", found by counter search" : "");
+            dl_persist_counter(idx, j->last_fcnt_down);
             j->state = DL_IDLE;
             return;
         }
-        ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': no ACK in uplink FCnt %lu (attempt %u/%u)",
-                 (unsigned long)j->id, dev->device_name, (unsigned long)fcnt32, j->attempts, j->max_attempts);
-        if (j->attempts >= j->max_attempts) {
-            ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': FAILED - no ACK after %u attempts",
-                     (unsigned long)j->id, dev->device_name, j->attempts);
+        ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': no ACK in uplink FCnt %lu (%s)",
+                 (unsigned long)j->id, dev->device_name, (unsigned long)fcnt32,
+                 j->guessing ? "counter search" : "stored counter");
+        if (!dl_after_noack(j, dev)) {
             j->state = DL_IDLE;
             return;
         }
@@ -1299,8 +1401,11 @@ static void dl_on_uplink(int idx, const lorawan_uplink_hdr_t *h, uint32_t fcnt32
         return;
     }
 
-    /* PHYPayload: MHDR | DevAddr | FCtrl | FCnt | FPort | FRMPayload | MIC (LoRaWAN 1.0.x, no FOpts) */
-    uint32_t fcnt_down = j->fcnt_set ? j->fcnt_down + j->attempts : fcnt32;
+    /* PHYPayload: MHDR | DevAddr | FCtrl | FCnt | FPort | FRMPayload | MIC (LoRaWAN 1.0.x, no FOpts).
+     * FCntDown is this node's own counter (search candidate while guessing), always the full 32-bit
+     * value for MIC / encryption; only the low 16 bits go on air. */
+    uint32_t fcnt_down = j->guessing ? j->guess_val : j->use_fcnt;
+    if (j->fcnt16) fcnt_down &= 0xFFFF;
     uint8_t *f = s_dl_tx.frame;
     f[0] = j->confirmed ? 0xA0 : 0x60;                         /* Confirmed / Unconfirmed Data Down */
     memcpy(&f[1], &dev->dev_addr, 4);
@@ -1328,16 +1433,19 @@ static void dl_on_uplink(int idx, const lorawan_uplink_hdr_t *h, uint32_t fcnt32
     s_dl_tx.power_dbm = j->power_dbm;
     s_dl_tx.armed = true;
 
-    j->attempts++;
+    if (!j->guessing) j->attempts++;
     j->last_fcnt_up = fcnt32;
     j->last_fcnt_down = fcnt_down;
     j->state = DL_ARMED;
 
+    char phase[48];
+    if (j->guessing) snprintf(phase, sizeof(phase), "counter search, try %u/%u", j->guess_tries + 1, LORA_DL_GUESS_TRIES);
+    else snprintf(phase, sizeof(phase), "attempt %u/%u", j->attempts, j->max_attempts);
     char hex[2 * (13 + LORA_DL_MAX_PAYLOAD) + 1];
     dl_hex(f, s_dl_tx.len, hex, sizeof(hex));
-    ESP_LOGI(LORA_DL_TAG, "[DL] job %lu '%s': attempt %u/%u answers uplink FCnt %lu in RX1 (+%u ms): MHDR 0x%02X, "
+    ESP_LOGI(LORA_DL_TAG, "[DL] job %lu '%s': %s answers uplink FCnt %lu in RX1 (+%u ms): MHDR 0x%02X, "
              "FCtrl 0x%02X, FCntDown %lu, FPort %u, %u bytes on air ~%lu ms | %s",
-             (unsigned long)j->id, dev->device_name, j->attempts, j->max_attempts, (unsigned long)fcnt32,
+             (unsigned long)j->id, dev->device_name, phase, (unsigned long)fcnt32,
              j->rx1_delay_ms, f[0], f[5], (unsigned long)fcnt_down, j->fport, s_dl_tx.len,
              (unsigned long)(lora_airtime_us(s_dl_tx.len, j->preamble, false) / 1000), hex);
 }
@@ -1433,6 +1541,9 @@ static void dl_tx_service(uint32_t now_ms) {
     s_dl_tx.armed = false;
     s_rfd.tx++;
     j->state = j->confirmed ? DL_WAIT_ACK : DL_IDLE;
+    /* Unconfirmed: no ACK ever comes, so advance (and persist) the counter now; a confirmed job
+     * persists only once its ACK proves the sensor accepted the value. */
+    if (!j->confirmed) dl_persist_counter((int)s_dl_tx.dev_idx, j->last_fcnt_down);
     int64_t at_us = t1 - s_dl_tx.uplink_end_us;
     ESP_LOGI(LORA_DL_TAG, "[DL] job %lu '%s': TX at uplink end + %lld.%03lld ms (target %u ms, %+lld us; SetTx call "
              "%lld us, prepared %lld ms ahead, uplink end +-%lu us), airtime %lu ms - %s",

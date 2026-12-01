@@ -118,6 +118,7 @@ enum pkt_type_cmd
     PKT_TYPE_CMD_GET_LAST_VALUE   = 0x44,  /* ESP32 -> RP2040: dev_addr(4) + key[16]: newest archived value */
     PKT_TYPE_RES_LAST_VALUE       = 0x45,  /* RP2040 -> ESP32: dev_addr, key[16], status, value, ts, expected interval, unit[8] */
     PKT_TYPE_PUSH_MQTT_DEV        = 0x46,  /* RP2040 -> ESP32: MQTT key selection of one device (after its 0x3F) */
+    PKT_TYPE_CMD_SET_FCNT_DOWN    = 0x47,  /* ESP32 -> RP2040: dev_addr(4) + fcnt_down(4): persist downlink counter into the device JSON (FAT32) */
 
 
     /* ── 0xA0..0xAF: Power, Hardware & Buzzer Control ─────────────────── */
@@ -257,6 +258,19 @@ int rp2040_send_set_threshold(uint32_t dev_addr, const char *rule_id,
  */
 int rp2040_send_set_offset(uint32_t dev_addr, const char *key,
                            float value, const char *unit, uint32_t timeout_ms);
+
+/**
+ * @brief Persist the LoRaWAN downlink frame counter of one device into its JSON on the SD card.
+ *
+ * Fire-and-forget (the RP2040 writes FAT32, the ESP32 keeps the value in RAM anyway). Each sensor
+ * has its own counter; it must survive a reboot so a downlink never falls behind the sensor's
+ * accepted counter (LoRaWAN MAX_FCNT_GAP).
+ *
+ * @param dev_addr Device network address.
+ * @param fcnt_down Downlink counter value to store.
+ * @return 0 on success, negative on a UART error.
+ */
+int rp2040_send_set_fcnt_down(uint32_t dev_addr, uint32_t fcnt_down);
 
 #ifdef __cplusplus
 } /*extern "C"*/

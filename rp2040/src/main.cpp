@@ -880,6 +880,19 @@ static void handle_packet(const uint8_t* buffer, size_t size)
             break;
         }
 
+        case PKT_TYPE_CMD_SET_FCNT_DOWN: {
+            /* Payload: [1..4] dev_addr (uint32_t), [5..8] fcnt_down (uint32_t). Fire-and-forget. */
+            if (size < 9) {
+                LogSerial.printf("RP2040: CMD_SET_FCNT_DOWN payload too short (%u bytes)\r\n", (unsigned)size);
+                break;
+            }
+            uint32_t dev_addr = 0, fcnt_down = 0;
+            memcpy(&dev_addr, &buffer[1], 4);
+            memcpy(&fcnt_down, &buffer[5], 4);
+            lorasensors_save_fcnt_down_to_sd(sd_card_get_fs(), dev_addr, fcnt_down);
+            break;
+        }
+
         default:
             break;
     }

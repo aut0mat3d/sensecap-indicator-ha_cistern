@@ -65,6 +65,15 @@ confirmed: next uplink FCtrl.ACK ─► delivered │ no ACK ─► next attempt
 * Uplinks that arrive only via P2P cannot be answered (no RX1 timing) and show no ACK (no FCtrl).
 * Log: `[DL]` lines (tag `lora_dl`): queued, attempt / frame hex, `TX at uplink end + X ms (target, error,
   SetTx call, uplink end uncertainty)`, ACK / no ACK / FAILED, withdrawn, missed.
+* **Downlink frame counter** (own per device, LoRaWAN MAX_FCNT_GAP 16384): this node keeps the counter,
+  persisted in the device JSON on FAT32 (`fcnt_down`, one per sensor, survives a reboot; `0x47` writes it).
+  A downlink uses `stored + 1` (reused across the retries of one job, so a repeat re-ACKs); on an ACK
+  (confirmed) or after sending (unconfirmed) the new value is persisted. `fcnt=` forces a value and
+  disables the search. After 2 confirmed attempts with no ACK, a **counter search** tries candidates
+  ascending in steps of 16000 (< gap, so the first candidate above the sensor lands), 2 sends each,
+  up to a ceiling (1 000 000, or 65535 with the decoder `fcnt16` flag), then gives up and alerts. The
+  search never moves the sensor's counter by more than one gap, so it cannot lock the device out.
+  `lora_dl fcntset <device> <n>` seeds / corrects the stored value (e.g. after an SD swap).
 * Console: `lora_dl <device> <fport|-> <hex|-> [confirmed|unconfirmed] [key=app|nwk|none|<32 hex>]
   [fcnt=<n>] [retries=] [delay=] [preamble=] [power=]`, `lora_dl status`, `lora_dl cancel <device|all>`.
 
@@ -171,6 +180,7 @@ Rule: a page may take longer to fill, but neither MCU may stall. No side sends l
 | `0x44` | CMD_GET_LAST_VALUE | E→R | dev_addr(4) + key[16]: newest archived value of a key |
 | `0x45` | RES_LAST_VALUE | R→E | dev_addr, key[16], status (1 = value), value (float), timestamp, expected interval (s), unit[8]; posted on the ESP32 as `VIEW_EVENT_ARCHIVE_LAST_VALUE` |
 | `0x46` | PUSH_MQTT_DEV | R→E | dev_addr, count, count × {key[16], flags (bit 0 value, bit 1 alarm), expire_after_sec (uint32)}; sent right after the device's `0x3F` (§7) |
+| `0x47` | CMD_SET_FCNT_DOWN | E→R | dev_addr(4) + fcnt_down(4): persist the device's downlink counter into its JSON (FAT32) |
 | `0xA0` | CMD_COLLECT_INTERVAL | E→R | defined, not handled |
 | `0xA1/0xA2` | CMD_BEEP_ON/OFF | E→R | legacy click |
 | `0xA3/0xA4` | CMD_SHUTDOWN / POWER_ON | E→R | sensor power |
@@ -185,7 +195,7 @@ Rule: a page may take longer to fill, but neither MCU may stall. No side sends l
 | `0xBB` | LORA_TELEMETRY | R→E | DevAddr, FCnt, type, context, key, unit, value |
 | `0xBC` | LOCAL_TELEMETRY | R→E | onboard/Grove sensors |
 
-Free IDs for planned extensions: `0x47`–`0x48` (CLEAR_CHANNEL_HISTORY per NTTW roadmap).
+Free IDs for planned extensions: `0x48` (CLEAR_CHANNEL_HISTORY per NTTW roadmap).
 
 ## 7. MQTT / Home Assistant
 

@@ -378,6 +378,7 @@ static int8_t lorasensors_get_or_load_decoder(SdFat32 &sd, const char* decoder_n
     dec.downlink.preamble_symbols = dl ? (uint8_t)(dl["preamble_symbols"] | 8) : 8;
     dec.downlink.tx_power_dbm     = dl ? (int8_t)(dl["tx_power_dbm"] | 14) : 14;
     dec.downlink.max_retries      = dl ? (uint8_t)(dl["max_retries"] | 3) : 3;
+    dec.downlink.fcnt16           = dl ? (dl["fcnt16"] | false) : false;
 
     JsonObject commands = doc["commands"];
     if (commands) {
@@ -848,6 +849,10 @@ bool lorasensors_load_all(SdFat32 &sd) {
                     if (doc.containsKey("raw_offset_mm")) {
                         dev.raw_offset_mm = doc["raw_offset_mm"] | 0;
                     }
+                    /* Own LoRaWAN downlink frame counter of this sensor (one per device), persisted
+                     * here on FAT32 so it survives a reboot / power loss. 0 = unknown (never sent a
+                     * downlink, or recovered from a backup without the counter). */
+                    dev.fcnt_down = doc["fcnt_down"] | 0;
 
                     JsonObject keys = doc["keys"];
                     if (keys && keys.containsKey("app_skey")) {
@@ -1717,6 +1722,68 @@ bool lorasensors_save_offset_to_sd(SdFat32 &sd, uint32_t dev_addr, const char *k
         }
     }
 
+    return true;
+}
+
+bool lorasensors_save_fcnt_down_to_sd(SdFat32 &sd, uint32_t dev_addr, uint32_t fcnt_down) {
+    /* 1. Locate and parse the device JSON of this DevAddr (each sensor has its own counter) */
+    File32 dev_dir = sd.open("/devices/");
+    if (!dev_dir || !dev_dir.isDir()) {
+        LogSerial.println("RP2040 Error: /devices/ directory missing on SD!");
+        return false;
+    }
+
+    char target_path[128] = {0};
+    DynamicJsonDocument doc(SD_JSON_PARSE_DOC);
+    bool found_and_parsed = false;
+
+    File32 entry;
+    while (entry.openNext(&dev_dir, O_READ)) {
+        char filename[64];
+        entry.getName(filename, sizeof(filename));
+
+        if (!entry.isDir() && strstr(filename, ".json") != NULL) {
+            doc.clear();
+            DeserializationError err = deserializeJson(doc, entry);
+            if (!err) {
+                uint32_t file_dev_addr = parse_hex_u32(doc["dev_addr"] | "");
+                if (file_dev_addr == dev_addr) {
+                    snprintf(target_path, sizeof(target_path), "/devices/%s", filename);
+                    found_and_parsed = true;
+                    entry.close();
+                    break;
+                }
+            }
+        }
+        entry.close();
+    }
+    dev_dir.close();
+
+    if (!found_and_parsed) {
+        LogSerial.printf("RP2040 Error: No JSON config found for DevAddr 0x%08lX\r\n", (unsigned long)dev_addr);
+        return false;
+    }
+
+    /* 2. Update the counter and write the file back (keeps the rest of the config untouched) */
+    doc["fcnt_down"] = fcnt_down;
+
+    File32 file = sd.open(target_path, O_WRITE | O_CREAT | O_TRUNC);
+    if (!file) {
+        LogSerial.printf("RP2040 Error: Cannot open %s for writing\r\n", target_path);
+        return false;
+    }
+    serializeJsonPretty(doc, file);
+    file.close();
+    LogSerial.printf("RP2040: Stored fcnt_down=%lu for DevAddr 0x%08lX in %s\r\n",
+                     (unsigned long)fcnt_down, (unsigned long)dev_addr, target_path);
+
+    /* 3. Keep the streamed device struct in sync */
+    for (size_t d = 0; d < g_device_count; d++) {
+        if (g_devices[d].dev_addr == dev_addr) {
+            g_devices[d].fcnt_down = fcnt_down;
+            break;
+        }
+    }
     return true;
 }
 

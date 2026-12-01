@@ -1318,3 +1318,27 @@ int rp2040_send_set_offset(uint32_t dev_addr, const char *key,
 
     return 0;
 }
+
+int rp2040_send_set_fcnt_down(uint32_t dev_addr, uint32_t fcnt_down) {
+    /* Fire-and-forget: the ESP32 keeps the counter in RAM; the RP2040 persists it into the device
+     * JSON on FAT32 so it survives a reboot. Payload: [0x47][dev_addr 4][fcnt_down 4] */
+    uint8_t payload[9];
+    payload[0] = PKT_TYPE_CMD_SET_FCNT_DOWN;
+    memcpy(&payload[1], &dev_addr, 4);
+    memcpy(&payload[5], &fcnt_down, 4);
+
+    uint8_t cobs_buf[16];
+    cobs_encode_result ret = cobs_encode(cobs_buf, sizeof(cobs_buf), payload, sizeof(payload));
+    if (ret.status != COBS_ENCODE_OK) {
+        ESP_LOGE(TAG, "COBS encode failed for CMD_SET_FCNT_DOWN");
+        return -1;
+    }
+    cobs_buf[ret.out_len] = 0x00;
+
+    int written = _uart_write_safe(ESP32_COMM_PORT_NUM, cobs_buf, ret.out_len + 1);
+    if (written <= 0) {
+        ESP_LOGE(TAG, "UART write failed for CMD_SET_FCNT_DOWN");
+        return -1;
+    }
+    return 0;
+}

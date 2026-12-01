@@ -143,6 +143,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  preamble_symbols;
     int8_t   tx_power_dbm;
     uint8_t  max_retries;
+    bool     fcnt16;            /* true: sensor tracks FCntDown as 16 bit only (wrap at 65536); unverified, off by default */
 } lora_downlink_profile_t;
 
 typedef struct __attribute__((packed)) {
@@ -292,6 +293,12 @@ size_t lorasensors_build_command_payload(const lora_command_t* cmd, uint32_t val
  */
 bool lorasensors_save_offset_to_sd(SdFat32 &sd, uint32_t dev_addr, const char *key,
                                    float value, const char *unit);
+
+/**
+ * @brief Persist a sensor's LoRaWAN downlink frame counter into its device JSON on FAT32.
+ *        One counter per device; survives a reboot so downlinks stay within MAX_FCNT_GAP.
+ */
+bool lorasensors_save_fcnt_down_to_sd(SdFat32 &sd, uint32_t dev_addr, uint32_t fcnt_down);
 
 /**
  * @brief Atomically patch a specific threshold rule in a device's JSON on SD card

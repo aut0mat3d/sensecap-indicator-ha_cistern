@@ -16,7 +16,8 @@
     "confirmed": false,
     "preamble_symbols": 8,
     "tx_power_dbm": 14,
-    "max_retries": 3
+    "max_retries": 3,
+    "fcnt16": false
   },
   "commands": {
     "reboot": {

@@ -435,16 +435,19 @@ static void lora_dl_usage(void) {
            "  lora_dl <device> <fport|-> <hex|-> [options]   queue a downlink; sent in RX1 of the next direct uplink\n"
            "  lora_dl status                                 log all downlink jobs\n"
            "  lora_dl cancel <device|all>\n"
+           "  lora_dl fcntset <device> <counter>             set this node's stored downlink counter (persisted to SD)\n"
            "  <device>: name from the device JSON or DevAddr in hex; fport '-' = decoder profile, hex '-' = empty\n"
            "Options (default: decoder JSON \"downlink\" profile):\n"
            "  confirmed | unconfirmed      confirmed: ACK expected in the next uplink, retried otherwise\n"
+           "  noguess                      do not search for the sensor counter after 2 failures\n"
            "  key=app|nwk|none|<32 hex>    FRMPayload key (default: FPort 0 nwk_skey, else app_skey)\n"
-           "  fcnt=<n>                     FCntDown of the first attempt (default: FCnt of the answered uplink)\n"
+           "  fcnt=<n>                     force this FCntDown (default: stored counter + 1; disables the search)\n"
            "  retries=<0..10>  delay=<300..15000 ms>  preamble=<6..64>  power=<-9..22 dBm>\n"
            "  (EU868 868.0-868.6 MHz: max 14 dBm ERP, 1 %% duty cycle)\n"
            "Examples (Milesight EM500, FPort 85):\n"
-           "  lora_dl 05975DC9 85 FF28FF confirmed      report status (device info)\n"
+           "  lora_dl 05975DC9 85 FF28FF confirmed      report status (ACK = sensor heard us)\n"
            "  lora_dl 05975DC9 85 FF035802              report interval 600 s (u16 LE)\n"
+           "  lora_dl fcntset 05975DC9 10002            seed the counter after an SD swap / first use\n"
            "Results: [DL] lines in the log (tag lora_dl).\n");
 }
 
@@ -467,6 +470,20 @@ static int cmd_lora_dl(int argc, char **argv) {
             return 1;
         }
         printf("Cancel requested; result in the log.\n");
+        return 0;
+    }
+    if (argc >= 2 && strcmp(argv[1], "fcntset") == 0) {
+        char *end = NULL;
+        unsigned long v = (argc >= 4) ? strtoul(argv[3], &end, 0) : 0;
+        if (argc < 4 || !end || end == argv[3] || *end != '\0') {
+            printf("Usage: lora_dl fcntset <device> <counter>   (set this node's stored downlink counter)\n");
+            return 1;
+        }
+        if (!lora_model_request_downlink_setcounter(argv[2], (uint32_t)v)) {
+            printf("Busy: the previous downlink request is still being taken over, try again.\n");
+            return 1;
+        }
+        printf("Counter set requested; result in the log.\n");
         return 0;
     }
     if (argc < 4) {
@@ -500,6 +517,8 @@ static int cmd_lora_dl(int argc, char **argv) {
             req.confirmed = 1;
         } else if (strcmp(a, "unconfirmed") == 0) {
             req.confirmed = 0;
+        } else if (strcmp(a, "noguess") == 0) {
+            req.guess = 0;
         } else if (strncmp(a, "key=", 4) == 0) {
             const char *k = a + 4;
             size_t klen = 0;
@@ -548,7 +567,7 @@ static void register_lora_dl(void) {
     const esp_console_cmd_t cmd = {
         .command = "lora_dl",
         .help    = "Queue a LoRaWAN downlink (sent in RX1 of the next direct uplink), status, cancel",
-        .hint    = "<device> <fport|-> <hex|-> [confirmed] [key=..] [fcnt=..] [retries=..] [delay=..] [preamble=..] [power=..] | status | cancel <device|all>",
+        .hint    = "<device> <fport|-> <hex|-> [confirmed] [noguess] [key=..] [fcnt=..] [retries=..] [delay=..] [preamble=..] [power=..] | status | cancel <device|all> | fcntset <device> <n>",
         .func    = &cmd_lora_dl,
     };
     ESP_ERROR_CHECK(esp_console_cmd_register(&cmd));

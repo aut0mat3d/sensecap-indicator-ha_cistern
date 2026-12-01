@@ -202,6 +202,18 @@ too far ahead. Its FCntDown is now 10000 → "from uplink" (24.4k) is within the
 device (last used / ACKed), persisted on the SD card (LittleFS), sent as last + 1. It travels in every P2P
 retransmit (new format); the highest value seen in the network wins and becomes the current value. Only when
 2 attempts get no ACK, guessing starts (confirmed probes in 16000 steps, then climbing to the wanted value).
+
+**Implemented 2026-12-01 (flashed, verified).** Per-device counter in the device JSON on FAT32 (`fcnt_down`,
+one per sensor, up to 16); RP2040 parses it, streams it via `0x3F`, and persists it on `0x47`
+(`lorasensors_save_fcnt_down_to_sd`). ESP32: a downlink uses `stored + 1`, reused across the retries of one
+job; persisted on the ACK (confirmed) or after sending (unconfirmed). `fcnt=` forces a value (and disables
+the search); `lora_dl fcntset <dev> <n>` seeds/corrects it; decoder `downlink.fcnt16` hooks a 16-bit device
+(off by default, unverified). Counter search after 2 confirmed failures: candidates +16000 each, 2 sends
+each, ceiling 1 000 000 (65535 if fcnt16), then abort + alert; cannot lock the sensor out (never jumps > one
+gap). Seeded `fcntset 10002`; verified `FF28FF confirmed` -> FCntDown 10003, delivered (the ACK-carrier
+uplink first came only via P2P, so attempt 2 re-sent 10003 and the EM500 re-ACKed the duplicate - exactly the
+reuse path), persisted 10003. Open: carry the counter in the new P2P format (highest wins) so a second node
+keeps it; add `fcnt_down` to the sdcontent reference device JSON once the real card is updated.
 Extra uplinks (ACK carrier 2 s after a regular one) must not disturb the report interval learner.
 FF28FF ("report_status") gave no device-info channels (`FF 01/09/0A/16/0F`), neither in the ACK uplink nor in
 the next regular one (09:56, which came 2.2 s later than the old 300.4 s raster: the extra uplink shifts

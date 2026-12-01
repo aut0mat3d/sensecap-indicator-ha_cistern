@@ -55,6 +55,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  preamble_symbols;  /* downlink preamble (LoRaWAN: 8) */
     int8_t   tx_power_dbm;      /* EU868 868.0-868.6 MHz: max 14 dBm ERP */
     uint8_t  max_retries;       /* confirmed: further attempts when the ACK is missing */
+    bool     fcnt16;            /* true: sensor tracks FCntDown as 16 bit only (wrap at 65536); unverified, off by default */
 } lora_downlink_profile_t;
 
 typedef enum {
@@ -343,8 +344,9 @@ typedef struct {
     lora_dl_key_mode_t key_mode;
     uint8_t            key[16];        /* LORA_DL_KEY_CUSTOM */
     int8_t             confirmed;      /* -1: profile, 0: unconfirmed, 1: confirmed */
-    bool               fcnt_set;       /* false: FCntDown = 32-bit FCnt of the answered uplink */
-    uint32_t           fcnt_down;      /* first attempt; each further attempt adds 1 */
+    int8_t             guess;          /* -1/1: search for the sensor counter after 2 failures (confirmed only), 0: off */
+    bool               fcnt_set;       /* false: FCntDown = this node's stored counter + 1 */
+    uint32_t           fcnt_down;      /* explicit FCntDown when fcnt_set (also disables the search) */
     int16_t            retries;        /* -1: profile */
     int32_t            rx1_delay_ms;   /* -1: profile */
     int16_t            preamble;       /* -1: profile */
@@ -364,6 +366,10 @@ bool lora_model_request_downlink_cancel(const char *device);
 
 /** Logs all downlink jobs */
 bool lora_model_request_downlink_status(void);
+
+/** Sets this node's stored downlink counter for a device and persists it (SD). Use after recovering
+ *  a known value, or to correct it; the next downlink then uses this value + 1. */
+bool lora_model_request_downlink_setcounter(const char *device, uint32_t fcnt_down);
 
 /**
  * @brief Requests a Standalone P2P Time Broadcast frame.
