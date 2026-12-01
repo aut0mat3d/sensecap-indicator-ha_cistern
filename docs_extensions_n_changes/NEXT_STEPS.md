@@ -214,6 +214,25 @@ it) – the GUI "read sensor details" must reboot the sensor (decoder JSON needs
 **FCntDown over a reboot (10:41–11:06):** `fcnt=1` and `fcnt=2` (confirmed FF28FF) after the reboot: no ACK;
 `fcnt=10002`: ACK at once (extra uplink 1.2 s later). → **The EM500 keeps its downlink counter over a reboot
 too** (now 10002). Both counters are non-volatile; only a factory reset / new ABP session could reset them.
+**FCntDown upper bound / rollover (research 2026-12-01, Semtech LoRaMac-node = LoRaWAN reference stack):**
+* v4.3.2 (LoRaWAN 1.0.2), `LoRaMac.c` OnRadioRxDone: the device keeps a **32-bit** `DownLinkCounter`; from the 16
+  bits on air it rebuilds `candidate = N + ((FCnt16 − N16) mod 65536)` (16-bit roll-over handled), checks the
+  MIC with that 32-bit value, rejects when the 16-bit difference ≥ `MAX_FCNT_GAP` 16384, rejects candidate == N
+  (repeat; confirmed repeat: ACK only). Accepted window: N+1 .. N+16383.
+* v4.4.7 (1.0.3), `LoRaMacCrypto.c` LoRaMacCryptoGetFCntDown: same 32-bit rebuild, gap check for every 1.0.x;
+  difference: a never-used counter (0xFFFFFFFF) accepts any first FCnt. The EM500 rejected 24418 on its first
+  downlink → it behaves like the 1.0.2 reference (4 observations match: 24418 no, 10000 yes, 1/2 no, 10002 yes).
+* Upper bound: 2^32 − 1 (4 294 967 295). The 16-bit boundary 65536 is no limit in the reference stack as long as
+  the sender uses the true 32-bit value for MIC / encryption. Reserve from 10002 at +1 per downlink: 55 533
+  downlinks until the 16-bit boundary (years), 4.29 × 10^9 in total.
+* Not verifiable without risk: the EM500 firmware itself at the 65536 crossing (Milesight code is closed). Only
+  a spare sensor on the bench (push the counter across 65536 in 4–5 confirmed steps) or Milesight support can
+  prove it. Design consequence: guessing never sprints – candidates 16383 / 32766 / 49149 / 65532 (high word 0)
+  cover every N in 0..65531 with at most 4 attempts, each accepted guess raises N by < 16384, never across
+  65536; after 4 misses: stop and alert (factory reset / ToolBox needed), no further climbing.
+* The rejected policy "FCntDown = FCntUp" would have pushed the counter to 65536 within months (uplink 24k
+  after ~84 days) – good that it is replaced by an own counter.
+
 **Gemini-era "other port" explained:** the EM500 sends some frames with FOpts `0D` and some without; the old
 parser read "FPort 13" for the first and the real FPort 85 for the second.
 
