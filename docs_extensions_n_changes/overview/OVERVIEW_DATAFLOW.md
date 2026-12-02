@@ -223,9 +223,36 @@ tables, two concerns:
   <src> <devaddr:rssi:snr> … [corruptmac]` builds a real-key v2 beacon and injects it into the RX path
   (no second node), the beacon counterpart of `lora_p2p_inject`.
 
-Remaining order: (3) DL_ANNOUNCE wired into the downlink jobs (§2a); (4) CLAIM slot protocol; (5) TIME
-decoupled from SNTP. Packet IDs / structs touched are listed in §6. Node id (`SRC`) source:
-`p2p_mesh.device_id` in `lora_globals.json` (`"AUTO"` = low 16 bits of `esp_read_mac(ESP_MAC_WIFI_STA)`).
+**Stages 3-5 implemented 2026-12-02** (downlink + retransmit coordination + decoupled TIME):
+
+* **(3) DL_ANNOUNCE (type 0x2).** A downlink job gets a random `prio` at creation and broadcasts
+  `DL_ANNOUNCE(DevAddr, Prio, TtlSec)` (TtlSec = device interval × 2, 60–300 s), re-announced every
+  ~45 s while active. On receiving a foreign announce for a sensor we also have a job for, the higher
+  `prio` wins (tie → lower `SRC`); the loser sets a hold (`s_dl_hold[idx]`, until `now + TtlSec`) and
+  `dl_on_uplink` refuses to arm RX1 while held, so the two downlinks do not both hit the same window.
+  An already-armed answer is withdrawn when a winning announce arrives. Replaces the v1 in-window CLAIM.
+* **(4) CLAIM slot protocol (type 0x5), §3.3.** The direct-decode retransmit no longer fires blindly
+  1.5–2.8 s after the uplink; it goes through a per-sensor coordinator (`s_rtx[]`, `rtx_start` /
+  `rtx_service`): pick a random slot (0–4 × 450 ms), send `CLAIM(DevAddr, FCnt32, Slot)`, wait a slot,
+  send a second CLAIM, then the RETRANSMIT. Hearing a foreign CLAIM for the same (DevAddr, FCnt) holds
+  us off (`rtx_on_foreign_claim` → `RTX_HELD`); receiving the peer's RETRANSMIT drops ours
+  (`rtx_on_retransmit_received`, called before the duplicate early-return); if neither happens within
+  2.5 s we send anyway. TTL re-propagation stays a direct enqueue (TTL-bounded, dup-checked; routing it
+  through CLAIM would cancel itself on its own trigger). This targets the measured collision cause
+  (two masters retransmitting the same uplink).
+* **(5) TIME decoupled from SNTP (type 0x3).** TIME is now v2 (`UTC(4) · Src(1: 0 = SNTP, 1 = relayed)`;
+  the old v1 8-byte frame is gone). An odd-period fallback scheduler (≈ 3611 s + jitter) broadcasts it
+  only when no UTC has travelled the mesh within the last hour (`s_last_mesh_utc_ms`, refreshed by every
+  retransmit that carries UTC and every received RETRANSMIT/TIME). In normal operation the 300 s
+  retransmits keep it fresh, so a standalone TIME almost never fires. RX applies the UTC like the
+  piggybacked one (unless this node has its own SNTP).
+* **Console / test hooks:** `lora_p2p_announce <src> <devaddr> <prio> <ttl>`, `lora_p2p_claim <src>
+  <devaddr> <fcnt32> [slot]`, each `[corruptmac]`; both inject real-key v2 frames into the RX path.
+
+All P2P v2 stages (1-5) are now implemented. Packet IDs / structs touched are listed in §6. Node id
+(`SRC`) source: `p2p_mesh.device_id` in `lora_globals.json` (`"AUTO"` = low 16 bits of
+`esp_read_mac(ESP_MAC_WIFI_STA)`). Next: a multi-day field test, then flash the father's node (same
+mesh key) for de-facto real operation.
 
 ## 4. Live telemetry on the ESP32
 

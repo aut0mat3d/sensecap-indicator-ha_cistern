@@ -738,6 +738,79 @@ static void register_lora_p2p_neighbour(void) {
     ESP_ERROR_CHECK(esp_console_cmd_register(&cmd));
 }
 
+/* ── lora_p2p_announce: inject a v2 DL_ANNOUNCE into the RX path (test downlink coordination) ───── */
+
+static int cmd_lora_p2p_announce(int argc, char **argv) {
+    if (argc < 5) {
+        printf("Usage: lora_p2p_announce <src_node_hex> <devaddr_hex> <prio> <ttl_sec> [corruptmac]\n"
+               "  Builds a v2 DL_ANNOUNCE with the configured mesh key and injects it, as if node\n"
+               "  'src_node' announced a downlink intent to the sensor. If this node has a pending\n"
+               "  downlink to the same sensor, a higher prio (tie: lower src) makes us hold.\n"
+               "  Example: lora_p2p_announce B123 05975DC9 200 180\n");
+        return 1;
+    }
+    char *end = NULL;
+    uint32_t src = strtoul(argv[1], &end, 16);
+    if (!end || *end != '\0' || src > 0xFFFF) { printf("Invalid src_node '%s'\n", argv[1]); return 1; }
+    uint32_t dev_addr = strtoul(argv[2], &end, 16);
+    if (!end || *end != '\0') { printf("Invalid devaddr '%s'\n", argv[2]); return 1; }
+    long prio, ttl;
+    if (!parse_long(argv[3], 0, 255, &prio)) { printf("Invalid prio '%s' (0..255)\n", argv[3]); return 1; }
+    if (!parse_long(argv[4], 1, 65535, &ttl)) { printf("Invalid ttl_sec '%s'\n", argv[4]); return 1; }
+    bool corrupt = (argc >= 6 && strcmp(argv[5], "corruptmac") == 0);
+    lora_model_test_inject_announce((uint16_t)src, dev_addr, (uint8_t)prio, (uint16_t)ttl, corrupt);
+    printf("Injected DL_ANNOUNCE; result in the log (tag lora_model / lora_dl).\n");
+    return 0;
+}
+
+static void register_lora_p2p_announce(void) {
+    const esp_console_cmd_t cmd = {
+        .command = "lora_p2p_announce",
+        .help    = "Inject a built P2P mesh v2 DL_ANNOUNCE into the RX path (test downlink coordination / hold)",
+        .hint    = "<src_node> <devaddr> <prio> <ttl_sec> [corruptmac]",
+        .func    = &cmd_lora_p2p_announce,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&cmd));
+}
+
+/* ── lora_p2p_claim: inject a v2 CLAIM into the RX path (test retransmit hold-off) ─────────────── */
+
+static int cmd_lora_p2p_claim(int argc, char **argv) {
+    if (argc < 4) {
+        printf("Usage: lora_p2p_claim <src_node_hex> <devaddr_hex> <fcnt32> [slot] [corruptmac]\n"
+               "  Builds a v2 CLAIM with the configured mesh key and injects it, as if node 'src_node'\n"
+               "  claimed the retransmit of (devaddr, fcnt32). If we are coordinating a retransmit of\n"
+               "  that exact frame, we hold off.\n"
+               "  Example: lora_p2p_claim B123 05975DC9 24500 0\n");
+        return 1;
+    }
+    char *end = NULL;
+    uint32_t src = strtoul(argv[1], &end, 16);
+    if (!end || *end != '\0' || src > 0xFFFF) { printf("Invalid src_node '%s'\n", argv[1]); return 1; }
+    uint32_t dev_addr = strtoul(argv[2], &end, 16);
+    if (!end || *end != '\0') { printf("Invalid devaddr '%s'\n", argv[2]); return 1; }
+    uint32_t fcnt32 = strtoul(argv[3], &end, 0);
+    if (!end || *end != '\0') { printf("Invalid fcnt32 '%s'\n", argv[3]); return 1; }
+    long slot = 0;
+    if (argc >= 5 && strcmp(argv[4], "corruptmac") != 0 && !parse_long(argv[4], 0, 255, &slot)) {
+        printf("Invalid slot '%s'\n", argv[4]); return 1;
+    }
+    bool corrupt = (argc >= 5 && strcmp(argv[argc - 1], "corruptmac") == 0);
+    lora_model_test_inject_claim((uint16_t)src, dev_addr, fcnt32, (uint8_t)slot, corrupt);
+    printf("Injected CLAIM; result in the log (tag lora_model).\n");
+    return 0;
+}
+
+static void register_lora_p2p_claim(void) {
+    const esp_console_cmd_t cmd = {
+        .command = "lora_p2p_claim",
+        .help    = "Inject a built P2P mesh v2 CLAIM into the RX path (test retransmit hold-off)",
+        .hint    = "<src_node> <devaddr> <fcnt32> [slot] [corruptmac]",
+        .func    = &cmd_lora_p2p_claim,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&cmd));
+}
+
 static void register_lora_dl(void) {
     const esp_console_cmd_t cmd = {
         .command = "lora_dl",
@@ -783,6 +856,8 @@ int indicator_cmd_init(void) {
     register_lora_p2p_inject();
     register_lora_rx();
     register_lora_p2p_neighbour();
+    register_lora_p2p_announce();
+    register_lora_p2p_claim();
 
     /* 4. Start UART REPL Driver */
     esp_console_dev_uart_config_t hw_config = ESP_CONSOLE_DEV_UART_CONFIG_DEFAULT();

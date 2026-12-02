@@ -296,6 +296,22 @@ void lora_model_test_inject_neighbour(uint16_t src_node, const uint8_t *entries,
                                       bool corrupt_mac);
 
 /**
+ * @brief Test hook: build a valid v2 DL_ANNOUNCE (real shared key) and feed it into the RX path,
+ *        as if node src_node announced its intent to downlink to dev_addr with the given priority
+ *        and intent lifetime, so the downlink coordination can be exercised without a second node.
+ */
+void lora_model_test_inject_announce(uint16_t src_node, uint32_t dev_addr, uint8_t prio,
+                                     uint16_t ttl_sec, bool corrupt_mac);
+
+/**
+ * @brief Test hook: build a valid v2 CLAIM (real shared key) and feed it into the RX path, as if
+ *        node src_node claimed the retransmit slot for (dev_addr, fcnt32), so the retransmit
+ *        coordination (hold-off) can be exercised without a second node.
+ */
+void lora_model_test_inject_claim(uint16_t src_node, uint32_t dev_addr, uint32_t fcnt32,
+                                  uint8_t slot, bool corrupt_mac);
+
+/**
  * @brief Update the nominal reporting interval for a specific device.
  * @param dev_addr Device address.
  * @param interval_sec Nominal interval in seconds.
@@ -317,7 +333,9 @@ typedef enum {
 typedef enum {
     TX_TYPE_P2P_RETRANSMIT   = 2,
     TX_TYPE_P2P_TIME         = 3,
-    TX_TYPE_P2P_NEIGHBOUR    = 4
+    TX_TYPE_P2P_NEIGHBOUR    = 4,
+    TX_TYPE_P2P_ANNOUNCE     = 5,
+    TX_TYPE_P2P_CLAIM        = 6
 } lora_tx_type_t;
 
 /**

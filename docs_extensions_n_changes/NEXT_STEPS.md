@@ -264,6 +264,18 @@ Deferred to later stages: delegation ("please send for me", best RSSI/SNR node),
 expected-answer proof per node (the EM500 antenna pattern is unknown — receiving a sensor does not prove it
 hears us), and a per-observation time series instead of the current last-seen snapshot.
 
+**Stages 3-5 — DONE 2026-12-02 (coordination).** (3) DL_ANNOUNCE (type 0x2): a downlink job announces its
+intent with a random prio; a peer with a lower prio (tie → higher SRC) holds its RX1 answer, so two
+downlinks never hit the same window. (4) CLAIM slot protocol (type 0x5, §3.3): the direct-decode
+retransmit now runs through a per-sensor coordinator (`s_rtx[]`/`rtx_start`/`rtx_service`) — random slot,
+two CLAIMs, then RETRANSMIT; a foreign CLAIM holds us off, a peer's RETRANSMIT drops ours, timeout 2.5 s —
+instead of the old blind 1.5–2.8 s delay (the measured collision cause). (5) TIME (type 0x3) is v2 now
+(UTC + src flag) and decoupled from SNTP: an odd-period (~3611 s) fallback that fires only when no UTC has
+travelled the mesh in the last hour. Console/test: `lora_p2p_announce`, `lora_p2p_claim`. Both firmwares
+build. **This is the test base**: flash the listener, exercise announce/claim/time via the inject hooks,
+then run the multi-day field test. Only Announce+Claim create the real radio stress; after flashing the
+father's node (same mesh key 0xD733) it is de-facto real operation. Not yet field-tested with two nodes.
+
 
 Sources: `main/lora/lora_model.c`, `rp2040/src/lorasensors.cpp`, `sdcontent/decoder/EM500-SWL.json`,
 Milesight EM500 manual (Class A, LoRaWAN 1.0.2 / 1.0.3, ABP / OTAA, application port 85 by default) and

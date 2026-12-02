@@ -167,6 +167,9 @@ static uint32_t        s_radio_recover_count = 0; /* TX / RX watchdog recoveries
 /* Time broadcast requested by another task (SNTP); 0 = none. Consumed by the LoRa task, which owns
  * the TX queue and the SX1262. */
 static volatile uint32_t s_pending_time_bcast_utc = 0;
+/* Monotonic ms of the last time any UTC was put on, or heard from, the mesh (retransmit or TIME).
+ * Used to suppress a standalone TIME broadcast while the mesh already carries UTC (§3.2 stage 5). */
+static uint32_t s_last_mesh_utc_ms = 0;
 
 /* No driver TX timeout timer exists (TimerStart is not ported): a transmission that reports no
  * TxDone within this time is aborted (SF12 / 64 bytes need ~2.5 s on air). */
@@ -1016,9 +1019,28 @@ typedef struct {
     bool               reaction;        /* created by a decoder reaction, not by a user */
     uint32_t           last_fcnt_up;    /* uplink answered by the last attempt */
     uint32_t           last_fcnt_down;  /* FCntDown actually put on air last */
+    uint8_t            prio;            /* DL_ANNOUNCE priority (random per job); higher wins, tie → lower SRC */
+    uint32_t           announce_ms;     /* monotonic ms of the last DL_ANNOUNCE we broadcast for this job */
 } dl_job_t;
 
 static dl_job_t s_dl_job[MAX_LORA_DEVICES];
+
+/* Foreign DL_ANNOUNCE hold: another node announced a downlink to this device and won the priority
+ * tie-break, so we hold our own answer until its intent lifetime lapses (DL_ANNOUNCE, §3.2 stage 3). */
+static struct {
+    bool     active;
+    uint32_t until_ms;   /* monotonic ms when the hold lapses */
+    uint16_t src;        /* the winning node */
+    uint8_t  prio;       /* its priority */
+} s_dl_hold[MAX_LORA_DEVICES];
+
+/* DL_ANNOUNCE: re-announce an active job at most this often; intent lifetime bounds a foreign hold. */
+#define LORA_DL_ANNOUNCE_PERIOD_MS 45000UL
+#define LORA_DL_ANNOUNCE_TTL_MIN   60
+#define LORA_DL_ANNOUNCE_TTL_MAX   300
+
+/* Defined with the v2 helpers further below; used by the downlink jobs above them. */
+static bool enqueue_announce(uint32_t dev_addr, uint8_t prio, uint16_t ttl_sec, uint32_t target_ms);
 static uint32_t s_dl_next_id = 1;
 
 typedef enum { DL_OP_SEND = 1, DL_OP_CANCEL, DL_OP_STATUS, DL_OP_SETCOUNTER } dl_op_t;
@@ -1210,6 +1232,7 @@ static bool dl_create_job(const lora_dl_request_t *r, bool reaction) {
     j.power_dbm = (int8_t)((pwr < -9) ? -9 : (pwr > 22) ? 22 : pwr);
     j.reaction = reaction;
     j.id = s_dl_next_id++;
+    j.prio = (uint8_t)(esp_random() & 0xFF);
     j.state = DL_WAIT_UPLINK;
 
     dl_job_t *slot = &s_dl_job[idx];
@@ -1229,6 +1252,20 @@ static bool dl_create_job(const lora_dl_request_t *r, bool reaction) {
              j.max_attempts, j.rx1_delay_ms, j.preamble, j.power_dbm, (unsigned long)j.use_fcnt,
              (unsigned long)dev->fcnt_down, j.fcnt16 ? ", 16-bit" : "",
              j.guess_enabled ? ", counter search on 2 failures" : "");
+
+    /* Announce the intent to the mesh so another node downlinking to the same sensor holds back
+     * (DL_ANNOUNCE, §3.2 stage 3). Clear any foreign hold left from an earlier round for this device. */
+    s_dl_hold[idx].active = false;
+    if (g_rf_cfg.mesh.enabled) {
+        uint32_t iv = dev->report_interval_sec ? dev->report_interval_sec : 300;
+        uint32_t ttl = iv * 2;
+        if (ttl < LORA_DL_ANNOUNCE_TTL_MIN) ttl = LORA_DL_ANNOUNCE_TTL_MIN;
+        if (ttl > LORA_DL_ANNOUNCE_TTL_MAX) ttl = LORA_DL_ANNOUNCE_TTL_MAX;
+        uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+        if (enqueue_announce(dev->dev_addr, slot->prio, (uint16_t)ttl, now_ms + 100 + (esp_random() % 300))) {
+            slot->announce_ms = now_ms;
+        }
+    }
     return true;
 }
 
@@ -1407,6 +1444,17 @@ static void dl_on_uplink(int idx, const lorawan_uplink_hdr_t *h, uint32_t fcnt32
         ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': uplink FCnt %lu not MIC-verified - no answer",
                  (unsigned long)j->id, dev->device_name, (unsigned long)fcnt32);
         return;
+    }
+    /* DL_ANNOUNCE hold: another node won the coordination for this sensor - let it answer first. */
+    if (s_dl_hold[idx].active) {
+        uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+        if ((int32_t)(s_dl_hold[idx].until_ms - now_ms) > 0) {
+            ESP_LOGI(LORA_DL_TAG, "[DL] job %lu '%s': held - node 0x%04X announced a downlink (prio %u) and won; "
+                     "waiting for a later uplink", (unsigned long)j->id, dev->device_name,
+                     s_dl_hold[idx].src, s_dl_hold[idx].prio);
+            return;
+        }
+        s_dl_hold[idx].active = false;   /* intent lifetime lapsed */
     }
     if (s_dl_tx.armed) {
         ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': another downlink is armed - waits for the next uplink",
@@ -1776,6 +1824,118 @@ static bool enqueue_neighbour_beacon(uint32_t target_ts_ms) {
     return true;
 }
 
+/* ── DL_ANNOUNCE (type 0x2): "I intend a downlink to this sensor" ────────────
+ * Body: DevAddr(4) · Prio(1) · TtlSec(2). No body encryption; header + CMAC only. */
+static size_t p2p_v2_build_announce(uint8_t *out, uint16_t src, uint32_t dev_addr, uint8_t prio, uint16_t ttl_sec) {
+    out[0] = P2P_V2_MAGIC;
+    out[1] = (uint8_t)((P2P_V2_VERSION << 4) | P2P_V2_T_ANNOUNCE);
+    uint16_t net = g_rf_cfg.mesh.network_id;
+    memcpy(&out[2], &src, 2);
+    memcpy(&out[4], &net, 2);
+    memcpy(&out[6], &dev_addr, 4);
+    out[10] = prio;
+    memcpy(&out[11], &ttl_sec, 2);
+    size_t body_end = 13;
+    uint8_t mac[4];
+    if (!p2p_v2_mac(g_rf_cfg.mesh.aes_key, out, body_end, mac)) return 0;
+    memcpy(&out[body_end], mac, 4);
+    return body_end + P2P_V2_MAC_LEN;   /* 17 bytes */
+}
+
+static bool enqueue_announce(uint32_t dev_addr, uint8_t prio, uint16_t ttl_sec, uint32_t target_ms) {
+    if (!g_rf_cfg.mesh.enabled) return false;
+    int slot = -1;
+    for (size_t i = 0; i < MAX_TX_QUEUE_SIZE; i++) {
+        if (!g_tx_queue[i].valid) { slot = (int)i; break; }
+    }
+    if (slot < 0) return false;
+    lora_tx_frame_t *frame = &g_tx_queue[slot];
+    memset(frame, 0, sizeof(lora_tx_frame_t));
+    size_t len = p2p_v2_build_announce(frame->raw_payload, p2p_node_id(), dev_addr, prio, ttl_sec);
+    if (len == 0) return false;
+    frame->payload_len = (uint8_t)len;
+    frame->target_timestamp_ms = target_ms;
+    frame->iq_inverted = false;
+    frame->tx_power_dbm = 14;
+    frame->msg_type = TX_TYPE_P2P_ANNOUNCE;
+    frame->dev_addr = dev_addr;
+    frame->valid = true;
+    ESP_LOGI(TAG, "Enqueued P2P v2 DL_ANNOUNCE for DevAddr 0x%08lX (prio %u, ttl %u s)",
+             (unsigned long)dev_addr, prio, ttl_sec);
+    return true;
+}
+
+void lora_model_test_inject_announce(uint16_t src_node, uint32_t dev_addr, uint8_t prio,
+                                     uint16_t ttl_sec, bool corrupt_mac) {
+    uint8_t buf[64];
+    size_t len = p2p_v2_build_announce(buf, src_node, dev_addr, prio, ttl_sec);
+    if (len == 0 || len > sizeof(s_test_rx_buf)) {
+        ESP_LOGW(TAG, "[P2P-TEST] announce build failed (key set?)");
+        return;
+    }
+    if (corrupt_mac) buf[len - 1] ^= 0xFF;
+    memcpy(s_test_rx_buf, buf, len);
+    s_test_rx_len = (uint16_t)len;
+    ESP_LOGI(TAG, "[P2P-TEST] queued a %u-byte v2 DL_ANNOUNCE (src 0x%04X, DevAddr 0x%08lX, prio %u, ttl %u%s) for the RX path",
+             (unsigned)len, src_node, (unsigned long)dev_addr, prio, ttl_sec, corrupt_mac ? ", MAC corrupted" : "");
+}
+
+/* ── CLAIM (type 0x5): "I will retransmit (dev_addr, fcnt32) in this slot" ────
+ * Body: DevAddr(4) · FCnt32(4) · Slot(1). No body encryption; header + CMAC only. */
+static size_t p2p_v2_build_claim(uint8_t *out, uint16_t src, uint32_t dev_addr, uint32_t fcnt32, uint8_t slot) {
+    out[0] = P2P_V2_MAGIC;
+    out[1] = (uint8_t)((P2P_V2_VERSION << 4) | P2P_V2_T_CLAIM);
+    uint16_t net = g_rf_cfg.mesh.network_id;
+    memcpy(&out[2], &src, 2);
+    memcpy(&out[4], &net, 2);
+    memcpy(&out[6], &dev_addr, 4);
+    memcpy(&out[10], &fcnt32, 4);
+    out[14] = slot;
+    size_t body_end = 15;
+    uint8_t mac[4];
+    if (!p2p_v2_mac(g_rf_cfg.mesh.aes_key, out, body_end, mac)) return 0;
+    memcpy(&out[body_end], mac, 4);
+    return body_end + P2P_V2_MAC_LEN;   /* 19 bytes */
+}
+
+static bool enqueue_claim(uint32_t dev_addr, uint32_t fcnt32, uint8_t slot, uint32_t target_ms) {
+    if (!g_rf_cfg.mesh.enabled) return false;
+    int s = -1;
+    for (size_t i = 0; i < MAX_TX_QUEUE_SIZE; i++) {
+        if (!g_tx_queue[i].valid) { s = (int)i; break; }
+    }
+    if (s < 0) return false;
+    lora_tx_frame_t *frame = &g_tx_queue[s];
+    memset(frame, 0, sizeof(lora_tx_frame_t));
+    size_t len = p2p_v2_build_claim(frame->raw_payload, p2p_node_id(), dev_addr, fcnt32, slot);
+    if (len == 0) return false;
+    frame->payload_len = (uint8_t)len;
+    frame->target_timestamp_ms = target_ms;
+    frame->iq_inverted = false;
+    frame->tx_power_dbm = 14;
+    frame->msg_type = TX_TYPE_P2P_CLAIM;
+    frame->dev_addr = dev_addr;
+    frame->trigger_fcnt = (uint16_t)(fcnt32 & 0xFFFF);
+    frame->valid = true;
+    return true;
+}
+
+void lora_model_test_inject_claim(uint16_t src_node, uint32_t dev_addr, uint32_t fcnt32,
+                                  uint8_t slot, bool corrupt_mac) {
+    uint8_t buf[64];
+    size_t len = p2p_v2_build_claim(buf, src_node, dev_addr, fcnt32, slot);
+    if (len == 0 || len > sizeof(s_test_rx_buf)) {
+        ESP_LOGW(TAG, "[P2P-TEST] claim build failed (key set?)");
+        return;
+    }
+    if (corrupt_mac) buf[len - 1] ^= 0xFF;
+    memcpy(s_test_rx_buf, buf, len);
+    s_test_rx_len = (uint16_t)len;
+    ESP_LOGI(TAG, "[P2P-TEST] queued a %u-byte v2 CLAIM (src 0x%04X, DevAddr 0x%08lX, FCnt %lu, slot %u%s) for the RX path",
+             (unsigned)len, src_node, (unsigned long)dev_addr, (unsigned long)fcnt32, slot,
+             corrupt_mac ? ", MAC corrupted" : "");
+}
+
 bool lora_model_enqueue_retransmit(uint32_t dev_addr, uint32_t fcnt32, uint8_t fport,
                                    uint8_t ttl, uint32_t fcnt_down, const uint8_t *raw_tlv, size_t tlv_len,
                                    uint32_t target_ts_ms) {
@@ -1799,6 +1959,7 @@ bool lora_model_enqueue_retransmit(uint32_t dev_addr, uint32_t fcnt32, uint8_t f
 
     uint32_t current_utc = (uint32_t)time(NULL);
     if (current_utc < 1700000000) current_utc = 0;
+    else s_last_mesh_utc_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);  /* UTC on the mesh */
 
     size_t len = p2p_v2_build_retransmit(frame->raw_payload, dev_addr, fcnt32, fport, ttl,
                                          fcnt_down, current_utc, raw_tlv, tlv_len);
@@ -1822,6 +1983,119 @@ bool lora_model_enqueue_retransmit(uint32_t dev_addr, uint32_t fcnt32, uint8_t f
              (unsigned long)dev_addr, (unsigned long)fcnt32, ttl, (unsigned long)fcnt_down,
              (unsigned long)current_utc, (unsigned long)target_ts_ms, frame->payload_len);
     return true;
+}
+
+/* ── Retransmit coordination: CLAIM slot protocol (§3.3) ─────────────────────
+ * Replaces the old blind "retransmit 1.5-2.8 s after the uplink" for the direct-decode retransmit
+ * (the measured cause of P2P losses: two masters retransmitting the same uplink collided). Per
+ * sensor: random slot, listen, CLAIM, listen, CLAIM again, RETRANSMIT. Hearing a foreign CLAIM for
+ * the same (DevAddr, FCnt) holds us off; receiving the peer's RETRANSMIT drops ours; if neither
+ * happens we send after a timeout. TTL re-propagation of a received retransmit stays a direct
+ * enqueue (it is TTL-bounded and dup-checked; routing it here would cancel itself on its trigger). */
+#define RTX_SLOT_MS         450    /* one slot: CLAIM airtime + reception + evaluation at SF10 */
+#define RTX_SLOT_COUNT      5      /* random slot 0..4 before the first CLAIM */
+#define RTX_HELD_TIMEOUT_MS 2500   /* if the claimed frame never arrives, send ours after this */
+
+typedef enum { RTX_IDLE = 0, RTX_CLAIM1, RTX_CLAIM2, RTX_SEND, RTX_HELD } rtx_state_t;
+static struct {
+    rtx_state_t state;
+    uint32_t    dev_addr;
+    uint32_t    fcnt32;
+    uint16_t    fcnt16;
+    uint8_t     fport;
+    uint8_t     ttl;
+    uint32_t    fcnt_down;
+    uint8_t     tlv[200];
+    uint8_t     tlv_len;
+    uint8_t     slot;
+    uint32_t    t_next_ms;
+    uint32_t    held_until_ms;
+    bool        foreign_claim;
+} s_rtx[MAX_LORA_DEVICES];
+
+static void rtx_start(int idx, uint32_t dev_addr, uint32_t fcnt32, uint8_t fport, uint8_t ttl,
+                      uint32_t fcnt_down, const uint8_t *tlv, size_t tlv_len) {
+    if (idx < 0 || idx >= MAX_LORA_DEVICES || !g_rf_cfg.mesh.enabled) return;
+    if (!tlv || tlv_len == 0 || tlv_len > sizeof(s_rtx[0].tlv) || ttl == 0) return;
+    if (s_rtx[idx].state != RTX_IDLE && s_rtx[idx].fcnt32 == fcnt32) return;  /* already coordinating this frame */
+    uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    s_rtx[idx].state = RTX_CLAIM1;
+    s_rtx[idx].dev_addr = dev_addr;
+    s_rtx[idx].fcnt32 = fcnt32;
+    s_rtx[idx].fcnt16 = (uint16_t)(fcnt32 & 0xFFFF);
+    s_rtx[idx].fport = fport;
+    s_rtx[idx].ttl = ttl;
+    s_rtx[idx].fcnt_down = fcnt_down;
+    memcpy(s_rtx[idx].tlv, tlv, tlv_len);
+    s_rtx[idx].tlv_len = (uint8_t)tlv_len;
+    s_rtx[idx].slot = (uint8_t)(esp_random() % RTX_SLOT_COUNT);
+    s_rtx[idx].t_next_ms = now_ms + 100 + (uint32_t)s_rtx[idx].slot * RTX_SLOT_MS;
+    s_rtx[idx].held_until_ms = 0;
+    s_rtx[idx].foreign_claim = false;
+    ESP_LOGI(TAG, "Retransmit coordination for 0x%08lX FCnt %lu: slot %u, first CLAIM in %u ms",
+             (unsigned long)dev_addr, (unsigned long)fcnt32, s_rtx[idx].slot,
+             (unsigned)(s_rtx[idx].t_next_ms - now_ms));
+}
+
+/* A foreign CLAIM for (dev_addr, fcnt32) was heard: yield (hold off) if we have not sent yet. */
+static void rtx_on_foreign_claim(uint32_t dev_addr, uint32_t fcnt32, uint16_t src, uint8_t slot) {
+    int idx = dl_find_device_by_addr(dev_addr);
+    if (idx < 0 || s_rtx[idx].state == RTX_IDLE || s_rtx[idx].fcnt32 != fcnt32) return;
+    if (s_rtx[idx].state == RTX_SEND) return;   /* our RETRANSMIT is already queued */
+    uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    s_rtx[idx].foreign_claim = true;
+    s_rtx[idx].state = RTX_HELD;
+    s_rtx[idx].held_until_ms = now_ms + RTX_HELD_TIMEOUT_MS;
+    ESP_LOGI(TAG, "Retransmit of 0x%08lX FCnt %lu claimed by node 0x%04X (slot %u) - holding off",
+             (unsigned long)dev_addr, (unsigned long)fcnt32, src, slot);
+}
+
+/* A peer's RETRANSMIT for (dev_addr, fcnt32) arrived: the mesh already has the frame, drop ours. */
+static void rtx_on_retransmit_received(uint32_t dev_addr, uint32_t fcnt32) {
+    int idx = dl_find_device_by_addr(dev_addr);
+    if (idx < 0 || s_rtx[idx].state == RTX_IDLE || s_rtx[idx].fcnt32 != fcnt32) return;
+    ESP_LOGI(TAG, "Retransmit of 0x%08lX FCnt %lu dropped - a peer already relayed it",
+             (unsigned long)dev_addr, (unsigned long)fcnt32);
+    s_rtx[idx].state = RTX_IDLE;
+}
+
+/* Advance all retransmit coordinations (LoRa task); never transmits while the radio is busy. */
+static void rtx_service(uint32_t now_ms) {
+    for (int i = 0; i < MAX_LORA_DEVICES; i++) {
+        if (s_rtx[i].state == RTX_IDLE) continue;
+        if (s_rtx[i].state != RTX_HELD && (int32_t)(s_rtx[i].t_next_ms - now_ms) > 0) continue;
+        if (s_rx_busy || g_tx_in_progress || desense_active()) continue;
+
+        switch (s_rtx[i].state) {
+        case RTX_CLAIM1:
+            enqueue_claim(s_rtx[i].dev_addr, s_rtx[i].fcnt32, s_rtx[i].slot, now_ms);
+            s_rtx[i].state = RTX_CLAIM2;
+            s_rtx[i].t_next_ms = now_ms + RTX_SLOT_MS + (esp_random() % 150);
+            break;
+        case RTX_CLAIM2:
+            enqueue_claim(s_rtx[i].dev_addr, s_rtx[i].fcnt32, s_rtx[i].slot, now_ms);
+            s_rtx[i].state = RTX_SEND;
+            s_rtx[i].t_next_ms = now_ms + 250;
+            break;
+        case RTX_SEND:
+            lora_model_enqueue_retransmit(s_rtx[i].dev_addr, s_rtx[i].fcnt32, s_rtx[i].fport, s_rtx[i].ttl,
+                                          s_rtx[i].fcnt_down, s_rtx[i].tlv, s_rtx[i].tlv_len, now_ms);
+            s_rtx[i].state = RTX_IDLE;
+            break;
+        case RTX_HELD:
+            if ((int32_t)(s_rtx[i].held_until_ms - now_ms) <= 0) {
+                ESP_LOGI(TAG, "Held retransmit of 0x%08lX FCnt %lu: claimed frame never arrived - sending now",
+                         (unsigned long)s_rtx[i].dev_addr, (unsigned long)s_rtx[i].fcnt32);
+                lora_model_enqueue_retransmit(s_rtx[i].dev_addr, s_rtx[i].fcnt32, s_rtx[i].fport, s_rtx[i].ttl,
+                                              s_rtx[i].fcnt_down, s_rtx[i].tlv, s_rtx[i].tlv_len, now_ms);
+                s_rtx[i].state = RTX_IDLE;
+            }
+            break;
+        default:
+            s_rtx[i].state = RTX_IDLE;
+            break;
+        }
+    }
 }
 
 /* ── Rx Configuration Restore Helper ───────────────────────────────────── */
@@ -1855,7 +2129,27 @@ static void lora_model_restore_rx(void) {
     Radio.RxBoosted(0);
 }
 
-/* ── Standalone Time Broadcast Enqueue Helper ─────────────────────────── */
+/* ── TIME broadcast (type 0x3): UTC(4) · Src(1: 0 = SNTP, 1 = relayed) ───────
+ * v2 format (§3.2 stage 5). Decoupled from SNTP: a periodic odd-period scheduler sends it only when
+ * no UTC has travelled the mesh (a RETRANSMIT piggybacks UTC) within the last hour. */
+
+#define LORA_TIME_FALLBACK_MS   (3611UL * 1000UL)   /* odd period so two nodes do not lock step */
+#define LORA_TIME_SUPPRESS_MS   (3600UL * 1000UL)   /* skip TIME if the mesh carried UTC this recently */
+
+static size_t p2p_v2_build_time(uint8_t *out, uint16_t src, uint32_t utc, uint8_t src_flag) {
+    out[0] = P2P_V2_MAGIC;
+    out[1] = (uint8_t)((P2P_V2_VERSION << 4) | P2P_V2_T_TIME);
+    uint16_t net = g_rf_cfg.mesh.network_id;
+    memcpy(&out[2], &src, 2);
+    memcpy(&out[4], &net, 2);
+    memcpy(&out[6], &utc, 4);
+    out[10] = src_flag;
+    size_t body_end = 11;
+    uint8_t mac[4];
+    if (!p2p_v2_mac(g_rf_cfg.mesh.aes_key, out, body_end, mac)) return 0;
+    memcpy(&out[body_end], mac, 4);
+    return body_end + P2P_V2_MAC_LEN;   /* 15 bytes */
+}
 
 /* Runs in the LoRa task only (TX queue owner). Jitter comes from the ESP32 RNG: Radio.Random()
  * would switch the SX1262 to STDBY_RC with all radio IRQs disabled until the next RX/TX setup. */
@@ -1874,19 +2168,20 @@ static bool enqueue_time_broadcast(uint32_t utc_timestamp) {
     lora_tx_frame_t *frame = &g_tx_queue[slot];
     memset(frame, 0, sizeof(lora_tx_frame_t));
 
-    frame->raw_payload[0] = (uint8_t)(g_rf_cfg.sync_word);
-    frame->raw_payload[1] = 0x03; /* TX_TYPE_P2P_TIME */
-    memcpy(&frame->raw_payload[2], &g_rf_cfg.mesh.network_id, 2);
-    memcpy(&frame->raw_payload[4], &utc_timestamp, 4);
+    uint8_t src_flag = s_time_synced_via_ntp ? 0 : 1;   /* 0 = our own SNTP, 1 = relayed onward */
+    size_t len = p2p_v2_build_time(frame->raw_payload, p2p_node_id(), utc_timestamp, src_flag);
+    if (len == 0) return false;
 
-    frame->payload_len = 8;
+    frame->payload_len = (uint8_t)len;
     frame->target_timestamp_ms = xTaskGetTickCount() * portTICK_PERIOD_MS + 100 + (esp_random() % 500);
     frame->iq_inverted = false;
     frame->tx_power_dbm = 14;
     frame->msg_type = TX_TYPE_P2P_TIME;
     frame->valid = true;
+    s_last_mesh_utc_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
 
-    ESP_LOGI(TAG, "Enqueued Standalone P2P Time Broadcast (UTC: %lu)", (unsigned long)utc_timestamp);
+    ESP_LOGI(TAG, "Enqueued P2P v2 TIME broadcast (UTC %lu, src %s)",
+             (unsigned long)utc_timestamp, src_flag ? "relayed" : "SNTP");
     return true;
 }
 
@@ -1942,6 +2237,93 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
             memcmp(rxmac, &payload[size - P2P_V2_MAC_LEN], 4) != 0) {
             s_rfd.unknown++;
             ESP_LOGW(TAG, "[P2P] MAC mismatch from node 0x%04X (type %u, %u B) - forged / corrupted, dropped", src, type, size);
+            Radio.RxBoosted(0); return;
+        }
+
+        /* DL_ANNOUNCE (type 0x2): DevAddr(4) · Prio(1) · TtlSec(2). Another node intends a downlink
+         * to this sensor. If we also have one pending, the lower priority holds back (tie → higher
+         * SRC holds), so the two downlinks do not both hit the same RX1 window (§3.2 stage 3). */
+        if (type == P2P_V2_T_ANNOUNCE) {
+            if (size != P2P_V2_HDR_LEN + 7 + P2P_V2_MAC_LEN) {
+                s_rfd.unknown++;
+                ESP_LOGW(TAG, "[P2P] DL_ANNOUNCE from node 0x%04X wrong size (%u)", src, size);
+                Radio.RxBoosted(0); return;
+            }
+            uint32_t a_dev = 0; uint16_t a_ttl = 0;
+            memcpy(&a_dev, &payload[6], 4);
+            uint8_t a_prio = payload[10];
+            memcpy(&a_ttl, &payload[11], 2);
+            int idx = dl_find_device_by_addr(a_dev);
+            ESP_LOGI(TAG, "P2P v2 DL_ANNOUNCE from node 0x%04X for DevAddr 0x%08lX (prio %u, ttl %u s)",
+                     src, (unsigned long)a_dev, a_prio, a_ttl);
+            if (idx >= 0 && s_dl_job[idx].state != DL_IDLE) {
+                uint16_t me = p2p_node_id();
+                bool remote_wins = (a_prio > s_dl_job[idx].prio) ||
+                                   (a_prio == s_dl_job[idx].prio && src < me);
+                if (remote_wins) {
+                    uint32_t ttl_ms = (uint32_t)a_ttl * 1000;
+                    if (ttl_ms > (LORA_DL_ANNOUNCE_TTL_MAX * 1000UL)) ttl_ms = LORA_DL_ANNOUNCE_TTL_MAX * 1000UL;
+                    s_dl_hold[idx].active = true;
+                    s_dl_hold[idx].until_ms = now_ms + ttl_ms;
+                    s_dl_hold[idx].src = src;
+                    s_dl_hold[idx].prio = a_prio;
+                    ESP_LOGW(LORA_DL_TAG, "[DL] job %lu '%s': node 0x%04X wins the downlink coordination "
+                             "(prio %u vs our %u) - holding our answer for up to %u s",
+                             (unsigned long)s_dl_job[idx].id, g_devices[idx].device_name, src, a_prio,
+                             s_dl_job[idx].prio, a_ttl);
+                    /* Withdraw an answer already armed for this device so the winner has the RX1 window. */
+                    if (s_dl_tx.armed && s_dl_tx.dev_idx == (uint8_t)idx) {
+                        s_dl_tx.armed = false;
+                        if (s_dl_job[idx].attempts > 0) s_dl_job[idx].attempts--;
+                        s_dl_job[idx].state = DL_WAIT_UPLINK;
+                    }
+                } else {
+                    ESP_LOGI(LORA_DL_TAG, "[DL] job %lu '%s': we keep the downlink (our prio %u vs node 0x%04X's %u)",
+                             (unsigned long)s_dl_job[idx].id, g_devices[idx].device_name,
+                             s_dl_job[idx].prio, src, a_prio);
+                }
+            }
+            Radio.RxBoosted(0); return;
+        }
+
+        /* CLAIM (type 0x5): DevAddr(4) · FCnt32(4) · Slot(1). Another node will retransmit this exact
+         * frame; if we were about to retransmit it too, hold off (§3.3 stage 4). */
+        if (type == P2P_V2_T_CLAIM) {
+            if (size != P2P_V2_HDR_LEN + 9 + P2P_V2_MAC_LEN) {
+                s_rfd.unknown++;
+                ESP_LOGW(TAG, "[P2P] CLAIM from node 0x%04X wrong size (%u)", src, size);
+                Radio.RxBoosted(0); return;
+            }
+            uint32_t c_dev = 0, c_fcnt = 0;
+            memcpy(&c_dev, &payload[6], 4);
+            memcpy(&c_fcnt, &payload[10], 4);
+            uint8_t c_slot = payload[14];
+            ESP_LOGI(TAG, "P2P v2 CLAIM from node 0x%04X for DevAddr 0x%08lX (FCnt %lu, slot %u)",
+                     src, (unsigned long)c_dev, (unsigned long)c_fcnt, c_slot);
+            rtx_on_foreign_claim(c_dev, c_fcnt, src, c_slot);
+            Radio.RxBoosted(0); return;
+        }
+
+        /* TIME (type 0x3): UTC(4) · Src(1). Standalone time, decoupled from SNTP (§3.2 stage 5). */
+        if (type == P2P_V2_T_TIME) {
+            if (size != P2P_V2_HDR_LEN + 5 + P2P_V2_MAC_LEN) {
+                s_rfd.unknown++;
+                ESP_LOGW(TAG, "[P2P] TIME from node 0x%04X wrong size (%u)", src, size);
+                Radio.RxBoosted(0); return;
+            }
+            uint32_t t_utc = 0;
+            memcpy(&t_utc, &payload[6], 4);
+            uint8_t t_src = payload[10];
+            ESP_LOGI(TAG, "P2P v2 TIME from node 0x%04X: UTC %lu (src %s)",
+                     src, (unsigned long)t_utc, t_src ? "relayed" : "SNTP");
+            if (t_utc > 1700000000) {
+                s_last_mesh_utc_ms = now_ms;
+                if (!s_time_synced_via_ntp) {
+                    extern void time_service_apply_sync(uint32_t utc_sec, uint8_t flag);
+                    time_service_apply_sync(t_utc, 0x01);
+                    ESP_LOGI(TAG, "RTC & RP2040 synced via P2P TIME: %lu", (unsigned long)t_utc);
+                }
+            }
             Radio.RxBoosted(0); return;
         }
 
@@ -2040,11 +2422,18 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
             dl_persist_counter(matched_idx, rx_fcnt_down);
         }
 
+        /* A peer already relayed this frame: drop any retransmit coordination we had for it (§3.3).
+         * Done before the duplicate check, which may return early for a frame we decoded directly. */
+        rtx_on_retransmit_received(rx_dev_addr, fcnt32);
+
         /* Apply the piggybacked time before the duplicate check */
-        if (remote_utc > 1700000000 && !s_time_synced_via_ntp) {
-            extern void time_service_apply_sync(uint32_t utc_sec, uint8_t flag);
-            time_service_apply_sync(remote_utc, 0x01);
-            ESP_LOGI(TAG, "RTC & RP2040 synced via P2P Time: %lu", (unsigned long)remote_utc);
+        if (remote_utc > 1700000000) {
+            s_last_mesh_utc_ms = now_ms;   /* a RETRANSMIT carried UTC: suppresses a standalone TIME */
+            if (!s_time_synced_via_ntp) {
+                extern void time_service_apply_sync(uint32_t utc_sec, uint8_t flag);
+                time_service_apply_sync(remote_utc, 0x01);
+                ESP_LOGI(TAG, "RTC & RP2040 synced via P2P Time: %lu", (unsigned long)remote_utc);
+            }
         }
 
         if (is_duplicate_frame(rx_dev_addr, fcnt16)) {
@@ -2275,11 +2664,10 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
         /* Enqueue P2P Mesh Retransmit broadcast or Standalone Time Broadcast */
         if (g_rf_cfg.mesh.enabled && matched && frm_len > 0) {
             if (g_rf_cfg.mesh.broadcast_ttl > 0) {
-                // 1500 ms base delay ensures RX1 downlink is done; max 2800 ms ensures finish before packet 2
-                uint32_t retransmit_delay = 1500 + (esp_random() % 1300);
-                uint32_t retransmit_ts = now_ms + retransmit_delay;
-                lora_model_enqueue_retransmit(rx_dev_addr, fcnt32, fport, g_rf_cfg.mesh.broadcast_ttl,
-                                              g_devices[matched_idx].fcnt_down, &payload[frm_idx], frm_len, retransmit_ts);
+                /* CLAIM-coordinated retransmit (§3.3): the coordinator picks a slot, claims it and
+                 * sends, or holds off if another node claims / relays the same frame first. */
+                rtx_start(matched_idx, rx_dev_addr, fcnt32, fport, g_rf_cfg.mesh.broadcast_ttl,
+                          g_devices[matched_idx].fcnt_down, &payload[frm_idx], frm_len);
             } else if (g_rf_cfg.time_cfg.p2p_sync_enabled) {
                 /* If Retransmit is disabled (TTL=0), send a standalone time broadcast if we have a valid time */
                 uint32_t current_utc = (uint32_t)time(NULL);
@@ -2556,9 +2944,49 @@ void lora_model_update(void) {
             }
         }
 
+        /* Standalone TIME, decoupled from SNTP (§3.2 stage 5): an odd-period fallback that fires only
+         * when no UTC has travelled the mesh (a RETRANSMIT piggybacks it) within the last hour. In
+         * normal operation retransmits keep s_last_mesh_utc_ms fresh, so this almost never triggers. */
+        {
+            static uint32_t s_next_time_ms = 0;
+            if (g_rf_cfg.mesh.enabled && now_ms >= s_next_time_ms) {
+                if (s_next_time_ms != 0) {
+                    uint32_t utc = (uint32_t)time(NULL);
+                    bool mesh_has_utc = (s_last_mesh_utc_ms != 0) &&
+                                        ((uint32_t)(now_ms - s_last_mesh_utc_ms) < LORA_TIME_SUPPRESS_MS);
+                    if (utc >= 1700000000 && !mesh_has_utc) {
+                        enqueue_time_broadcast(utc);
+                    }
+                }
+                s_next_time_ms = now_ms + LORA_TIME_FALLBACK_MS + (esp_random() % 120000);
+            }
+        }
+
         /* Downlink jobs: console requests, RX1 transmission of an armed downlink */
         dl_take_request();
         dl_tx_service(now_ms);
+
+        /* Re-announce active downlink jobs periodically so a peer keeps holding (DL_ANNOUNCE §3.2). */
+        if (g_rf_cfg.mesh.enabled) {
+            for (int di = 0; di < (int)g_device_count; di++) {
+                dl_job_t *jj = &s_dl_job[di];
+                if (jj->state == DL_IDLE) continue;
+                /* Signed compare: announce_ms may be slightly in the future when the job was just
+                 * created this iteration (now_ms was sampled before dl_take_request). */
+                if ((int32_t)(now_ms - jj->announce_ms) < (int32_t)LORA_DL_ANNOUNCE_PERIOD_MS) continue;
+                uint32_t iv = g_devices[di].report_interval_sec ? g_devices[di].report_interval_sec : 300;
+                uint32_t ttl = iv * 2;
+                if (ttl < LORA_DL_ANNOUNCE_TTL_MIN) ttl = LORA_DL_ANNOUNCE_TTL_MIN;
+                if (ttl > LORA_DL_ANNOUNCE_TTL_MAX) ttl = LORA_DL_ANNOUNCE_TTL_MAX;
+                if (enqueue_announce(g_devices[di].dev_addr, jj->prio, (uint16_t)ttl,
+                                     now_ms + (esp_random() % 200))) {
+                    jj->announce_ms = now_ms;
+                }
+            }
+        }
+
+        /* Retransmit coordination: advance CLAIM slots / held retransmits (§3.3 stage 4) */
+        rtx_service(now_ms);
 
         /* Test frame injection (serial console): feed a built v2 frame into the RX path from this
          * task; skip while a real TX / RX is in progress so it never clobbers a live frame */
