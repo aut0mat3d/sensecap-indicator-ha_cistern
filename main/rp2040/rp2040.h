@@ -119,6 +119,7 @@ enum pkt_type_cmd
     PKT_TYPE_RES_LAST_VALUE       = 0x45,  /* RP2040 -> ESP32: dev_addr, key[16], status, value, ts, expected interval, unit[8] */
     PKT_TYPE_PUSH_MQTT_DEV        = 0x46,  /* RP2040 -> ESP32: MQTT key selection of one device (after its 0x3F) */
     PKT_TYPE_CMD_SET_FCNT_DOWN    = 0x47,  /* ESP32 -> RP2040: dev_addr(4) + fcnt_down(4): persist downlink counter into the device JSON (FAT32) */
+    PKT_TYPE_NEIGHBOUR_OBS        = 0x48,  /* ESP32 -> RP2040: src_node(2) + count(1) + count×{dev_addr(4),rssi(int8),snr(int8)} + utc(4): mesh neighbour observations to archive (LittleFS) */
 
 
     /* ── 0xA0..0xAF: Power, Hardware & Buzzer Control ─────────────────── */
@@ -271,6 +272,17 @@ int rp2040_send_set_offset(uint32_t dev_addr, const char *key,
  * @return 0 on success, negative on a UART error.
  */
 int rp2040_send_set_fcnt_down(uint32_t dev_addr, uint32_t fcnt_down);
+
+/**
+ * @brief Forward mesh NEIGHBOUR observations to the RP2040 for archiving.
+ *        Fire-and-forget. entries = count × { dev_addr(4), rssi(int8), snr(int8) }, exactly as they
+ *        arrive in a received NEIGHBOUR beacon body.
+ * @param src_node Relaying node id (SRC) the observations came from.
+ * @param entries  Packed entry bytes (count * 6).
+ * @param count    Number of entries (0 is ignored).
+ * @return 0 on success, negative on a UART error.
+ */
+int rp2040_send_neighbour_obs(uint16_t src_node, const uint8_t *entries, uint8_t count);
 
 #ifdef __cplusplus
 } /*extern "C"*/

@@ -1342,3 +1342,32 @@ int rp2040_send_set_fcnt_down(uint32_t dev_addr, uint32_t fcnt_down) {
     }
     return 0;
 }
+
+int rp2040_send_neighbour_obs(uint16_t src_node, const uint8_t *entries, uint8_t count) {
+    /* Fire-and-forget: [0x48][src(2)][count(1)][entries(count*6)][utc(4)]. The RP2040 folds these
+     * into its neighbour table and persists a bounded LittleFS snapshot. */
+    if (!entries || count == 0 || count > 20) return -1;
+    uint8_t payload[1 + 2 + 1 + 20 * 6 + 4];
+    size_t n = 0;
+    payload[n++] = PKT_TYPE_NEIGHBOUR_OBS;
+    memcpy(&payload[n], &src_node, 2); n += 2;
+    payload[n++] = count;
+    memcpy(&payload[n], entries, (size_t)count * 6); n += (size_t)count * 6;
+    uint32_t utc = (uint32_t)time(NULL);
+    memcpy(&payload[n], &utc, 4); n += 4;
+
+    uint8_t cobs_buf[1 + 2 + 1 + 20 * 6 + 4 + 8];
+    cobs_encode_result ret = cobs_encode(cobs_buf, sizeof(cobs_buf), payload, n);
+    if (ret.status != COBS_ENCODE_OK) {
+        ESP_LOGE(TAG, "COBS encode failed for NEIGHBOUR_OBS");
+        return -1;
+    }
+    cobs_buf[ret.out_len] = 0x00;
+
+    int written = _uart_write_safe(ESP32_COMM_PORT_NUM, cobs_buf, ret.out_len + 1);
+    if (written <= 0) {
+        ESP_LOGE(TAG, "UART write failed for NEIGHBOUR_OBS");
+        return -1;
+    }
+    return 0;
+}

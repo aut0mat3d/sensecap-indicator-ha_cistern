@@ -27,6 +27,7 @@
 #include "sdcard.hpp"
 #include "lorasensors.hpp"
 #include "data_storage.hpp"
+#include "mesh_neighbours.hpp"
 #include "console.hpp"
 #include "sensor_detect.hpp"
 #include "virtual_decoder.hpp"
@@ -893,6 +894,30 @@ static void handle_packet(const uint8_t* buffer, size_t size)
             break;
         }
 
+        case PKT_TYPE_NEIGHBOUR_OBS: {
+            /* Payload: [1..2] src_node, [3] count, then count×{dev_addr(4),rssi(i8),snr(i8)}, [..4] utc.
+             * Cheap: fold into the RAM table only; the snapshot is persisted later from loop1. */
+            if (size < 4) break;
+            uint16_t src = 0;
+            memcpy(&src, &buffer[1], 2);
+            uint8_t count = buffer[3];
+            size_t need = 4 + (size_t)count * 6 + 4;
+            if (count == 0 || count > 20 || size < need) {
+                LogSerial.printf("RP2040: NEIGHBOUR_OBS malformed (count %u, size %u)\r\n", count, (unsigned)size);
+                break;
+            }
+            uint32_t utc = 0;
+            memcpy(&utc, &buffer[4 + (size_t)count * 6], 4);
+            for (uint8_t i = 0; i < count; i++) {
+                const uint8_t *e = &buffer[4 + (size_t)i * 6];
+                uint32_t da = 0;
+                memcpy(&da, e, 4);
+                mesh_neighbours_record(src, da, (int8_t)e[4], (int8_t)e[5], utc);
+            }
+            DBG_P2P_PRINTF("neighbour obs from 0x%04X: %u sensor(s)", src, count);
+            break;
+        }
+
         default:
             break;
     }
@@ -1063,7 +1088,8 @@ void setup1()
     
     // Initialize data storage
     data_storage_init(&sd_card_get_fs());
-    
+    mesh_neighbours_load();
+
     // Initialize virtual decoder system & telemetry TX queue
     virtual_decoder_init();
     telemetry_tx_init();
@@ -1183,6 +1209,7 @@ void loop1()
                 last_bucket_check_ms = now_ms;
                 mutex_enter_blocking(&g_comm_mutex);
                 data_storage_process_buckets();
+                mesh_neighbours_tick(now_ms);
                 mutex_exit(&g_comm_mutex);
             }
 

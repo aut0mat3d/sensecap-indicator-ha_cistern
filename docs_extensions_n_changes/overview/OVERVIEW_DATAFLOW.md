@@ -191,10 +191,41 @@ hook `lora_p2p_inject` builds a valid v2 frame and feeds it into the RX path (no
 `corruptmac` tests MAC rejection, ttl>1 tests the on-air re-retransmit. **Found during the test: the unit's
 card still had the public-default `aes_key` / NetID 0x4A6F ("JoinTheOpenSource"); the user set a real random
 key + NetID (kept in `SDbackup/config/lora_globals.json`, git-ignored). The default is no longer blocked —
-it is the user's choice (see above).** Remaining order:
-(2) NEIGHBOUR beacon + table + RP2040 archive; (3) DL_ANNOUNCE wired
-into the downlink jobs (§2a); (4) CLAIM slot protocol; (5) TIME decoupled from SNTP. Packet IDs / structs
-touched are listed in §6. Node id (`SRC`) source: `p2p_mesh.device_id` in `lora_globals.json` (`"AUTO"` = low 16 bits of `esp_read_mac(ESP_MAC_WIFI_STA)`).
+it is the user's choice (see above).**
+
+**Stage 2 implemented 2026-12-02** (NEIGHBOUR beacon + local observation tables + RP2040 archive). Three
+tables, two concerns:
+
+* **Local observation (every node, pure RX).** Two tables answer "what is on my channel":
+  * **KNOWN** = the existing device status table (`s_device_status`, configured devices = exactly those we
+    can decode). Enriched with `rx_count_p2p` so the console shows a direct-vs-relayed split.
+  * **UNKNOWN** = a new ring buffer (`MAX_LORA_UNKNOWN_RX` = 8, newest on top, oldest evicted) of senders we
+    cannot decode: an unconfigured DevAddr (`LORA_UNK_NO_DEVICE`) or a configured DevAddr whose uplink MIC
+    fails (`LORA_UNK_MIC_FAIL` = wrong `nwk_skey`). This is the commissioning aid — a new sensor whose keys
+    do not match appears here with its DevAddr, so it is clearly a key/decoder mismatch, not a radio fault.
+    A frame that does not parse as LoRaWAN carries no DevAddr (`LORA_UNK_NOT_LORAWAN`, reserved).
+* **Mesh NEIGHBOUR table** (`lora_neighbour_t`, replaces the misnamed `lora_p2p_peer_t`; v2 supplies the
+  `SRC` node id so it is finally keyed by (node, sensor), not sensor alone). `src_node == own id` =
+  our own direct receptions (recorded on every decoded direct uplink); other ids come from received
+  NEIGHBOUR beacons. RSSI is clamped to int8 for the beacon. The old peer recording on a RETRANSMIT was
+  removed — the RSSI there is the relay→us link, not relay→sensor, so it is not neighbour data.
+* **Beacon (type 0x4).** Every ~5 min (+ up to 60 s jitter) a node serializes its own direct-reception
+  entries into a NEIGHBOUR beacon and enqueues it on the normal TX queue. Receivers verify the CMAC / NET,
+  merge each entry into the neighbour table and forward the raw entries to the RP2040 (`0x48`). Proper
+  gap-finding before TX comes with the CLAIM slot protocol (stage 4); for now the beacon is low-rate and
+  jittered.
+* **RP2040 archive.** `mesh_neighbours.{hpp,cpp}`: a bounded RAM table (`MESH_NEIGH_MAX` = 24, keyed by
+  (src, dev_addr), LRU-evicted) folded from each `0x48` packet in the handler (no I/O), persisted as a
+  capped text snapshot `/data/neighbours.csv` from loop1 under `g_comm_mutex` (dirty flag + ≥ 60 s between
+  writes, one `littlefs_driver_rewrite_file`, never from the packet handler) and reloaded at boot. A
+  per-observation time series is a later extension.
+* **Console / test.** `lora_rx [known|unknown|neighbours]` dumps the three tables; `lora_p2p_neighbour
+  <src> <devaddr:rssi:snr> … [corruptmac]` builds a real-key v2 beacon and injects it into the RX path
+  (no second node), the beacon counterpart of `lora_p2p_inject`.
+
+Remaining order: (3) DL_ANNOUNCE wired into the downlink jobs (§2a); (4) CLAIM slot protocol; (5) TIME
+decoupled from SNTP. Packet IDs / structs touched are listed in §6. Node id (`SRC`) source:
+`p2p_mesh.device_id` in `lora_globals.json` (`"AUTO"` = low 16 bits of `esp_read_mac(ESP_MAC_WIFI_STA)`).
 
 ## 4. Live telemetry on the ESP32
 
@@ -292,6 +323,7 @@ Rule: a page may take longer to fill, but neither MCU may stall. No side sends l
 | `0x45` | RES_LAST_VALUE | R→E | dev_addr, key[16], status (1 = value), value (float), timestamp, expected interval (s), unit[8]; posted on the ESP32 as `VIEW_EVENT_ARCHIVE_LAST_VALUE` |
 | `0x46` | PUSH_MQTT_DEV | R→E | dev_addr, count, count × {key[16], flags (bit 0 value, bit 1 alarm), expire_after_sec (uint32)}; sent right after the device's `0x3F` (§7) |
 | `0x47` | CMD_SET_FCNT_DOWN | E→R | dev_addr(4) + fcnt_down(4): persist the device's downlink counter into its JSON (FAT32) |
+| `0x48` | NEIGHBOUR_OBS | E→R | src_node(2) + count(1) + count × {dev_addr(4), rssi(int8), snr(int8)} + utc(4): mesh neighbour observations, archived as a capped LittleFS snapshot (`/data/neighbours.csv`) |
 | `0xA0` | CMD_COLLECT_INTERVAL | E→R | defined, not handled |
 | `0xA1/0xA2` | CMD_BEEP_ON/OFF | E→R | legacy click |
 | `0xA3/0xA4` | CMD_SHUTDOWN / POWER_ON | E→R | sensor power |

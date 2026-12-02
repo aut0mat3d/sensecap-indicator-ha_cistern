@@ -39,6 +39,8 @@ python3 scripts/sensecap_gap_analyze.py [--since "YYYY-MM-DD HH:MM"]            
 systemd-run --user --unit=sensecap-deaf-probe python3 $PWD/scripts/sensecap_deaf_probe.py   # auto rssi/scan on a deaf radio
 journalctl --user -u sensecap-deaf-probe                                              # what the probe did
 echo "arc_dump depth raw 240" > ~/sensecap_logs/rp2040.cmd                             # RP2040 archive as CSV
+echo "lora_rx" > ~/sensecap_logs/esp32.cmd                                             # KNOWN / UNKNOWN / NEIGHBOUR tables
+echo "lora_p2p_neighbour A534 05975DC9:-95:7" > ~/sensecap_logs/esp32.cmd              # inject a NEIGHBOUR beacon (standalone test)
 ```
 
 The analyzer classifies every FCnt as direct / P2P (forwarded or duplicate) / missing, lists IRQ events,
@@ -248,14 +250,19 @@ too** (now 10002). Both counters are non-volatile; only a factory reset / new AB
 **Gemini-era "other port" explained:** the EM500 sends some frames with FOpts `0D` and some without; the old
 parser read "FPort 13" for the first and the real FPort 85 for the second.
 
-**Neighbour table (user 2026-12-01, with the new P2P format):** `lora_p2p_peer_t` is keyed by the relayed
-sensor DevAddr, P2P frames carry no sender id → two relaying nodes merge into one entry. Needed: node id in
-the new P2P frames, a table per (sensor, node) with the RSSI/SNR at which that node hears the sensor (reported
-by the node) and at which we hear the node, last seen; rename the struct. Archive it (RP2040, per device /
-node) for later analysis of the P2P network (badly placed nodes, weather influence via external data).
-Use: pick the best sender for a downlink ("please send for me" delegation), retransmit coordination.
-The EM500 antenna pattern is unknown (compact two-board sandwich, no visible antenna): receiving a sensor
-does not prove it hears us → ACK of confirmed downlinks / expected answer is the proof per node.
+**Neighbour table + observation tables — DONE 2026-12-02 (P2P v2 stage 2).** `lora_p2p_peer_t` (keyed by
+relayed sensor only, no sender id) is replaced by `lora_neighbour_t`, keyed by (src_node, dev_addr) now that
+v2 frames carry `SRC`. Three tables (OVERVIEW_DATAFLOW §3.4): KNOWN (device status, decoded devices, +
+direct/p2p split), UNKNOWN (ring of undecodable senders: unconfigured DevAddr or MIC fail = key mismatch —
+the commissioning aid the user asked for), NEIGHBOUR (our own direct hearings under our own node id +
+received NEIGHBOUR beacons). Beacon type 0x4 every ~5 min (+jitter); receivers merge + forward to the RP2040
+(`0x48`), which keeps a bounded RAM table and a capped snapshot `/data/neighbours.csv` (`mesh_neighbours.cpp`,
+reloaded at boot). Console: `lora_rx [known|unknown|neighbours]`; test injection `lora_p2p_neighbour <src>
+<devaddr:rssi:snr> … [corruptmac]`. Both firmwares build. **Not yet flashed / field-tested** — standalone
+test next (flash listener, `lora_p2p_neighbour` inject → `lora_rx neighbours`, confirm `0x48` → RP2040 snapshot).
+Deferred to later stages: delegation ("please send for me", best RSSI/SNR node), which needs the ACK /
+expected-answer proof per node (the EM500 antenna pattern is unknown — receiving a sensor does not prove it
+hears us), and a per-observation time series instead of the current last-seen snapshot.
 
 
 Sources: `main/lora/lora_model.c`, `rp2040/src/lorasensors.cpp`, `sdcontent/decoder/EM500-SWL.json`,

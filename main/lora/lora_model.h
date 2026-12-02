@@ -12,7 +12,8 @@ extern "C" {
 #endif
 
 #define MAX_LORA_DEVICES          16
-#define MAX_LORA_PEERS            8
+#define MAX_LORA_NEIGHBOURS       16   /* (relay node, sensor) pairs tracked for the mesh neighbour view */
+#define MAX_LORA_UNKNOWN_RX       8    /* ring buffer of undecodable / unconfigured senders (newest on top) */
 #define MAX_TX_QUEUE_SIZE         8
 #define DUP_CACHE_SIZE            16
 #define MAX_THRESHOLDS_PER_DEVICE 8
@@ -175,23 +176,56 @@ typedef struct {
     uint16_t         fcnt_high;        /* Upper 16 bits of the 32-bit uplink FCnt (only 16 bits are on air), resolved via the MIC */
     bool             mic_verified;     /* An uplink MIC of this device matched since boot / config reload (nwk_skey proven) */
     uint32_t         rx_count;
+    uint32_t         rx_count_p2p;     /* Subset of rx_count that arrived via P2P relay (rest = direct) */
     bool             is_p2p_relayed;   /* True if last reception arrived via P2P Mesh */
     lora_dev_state_t state;
 } lora_device_status_t;
 
 /**
- * @brief Status of a remote P2P Mesh neighbor / relay peer.
+ * @brief Why a received frame could not be decoded into one of our configured devices
+ *        (populates the UNKNOWN discovery table).
+ */
+typedef enum {
+    LORA_UNK_NO_DEVICE = 0,  /* LoRaWAN uplink, but its DevAddr is not in our device config */
+    LORA_UNK_MIC_FAIL  = 1,  /* configured DevAddr but the uplink MIC failed (wrong nwk_skey) */
+    LORA_UNK_NOT_LORAWAN = 2 /* on-air frame that does not parse as a LoRaWAN uplink (no DevAddr) */
+} lora_unknown_reason_t;
+
+/**
+ * @brief One entry of the UNKNOWN sender table: a sender on the channel we cannot decode.
+ *
+ * Ring buffer, newest on top (older entries are evicted). Its purpose is commissioning /
+ * diagnostics: a new sensor whose keys do not match shows up here with its DevAddr, which tells
+ * the operator it is a key/decoder mismatch and not a radio problem.
  */
 typedef struct {
-    uint32_t last_dev_relayed; /* DevAddr of sensor relayed by this peer */
-    uint32_t last_seen_ts;     /* Unix timestamp */
-    uint32_t last_seen_ms;     /* Monotonic system tick ms */
+    uint32_t dev_addr;       /* LoRaWAN DevAddr (valid only if has_dev_addr) */
+    bool     has_dev_addr;   /* false for a non-LoRaWAN / unparseable frame */
+    uint32_t last_seen_ts;   /* Unix timestamp */
+    uint32_t last_seen_ms;   /* Monotonic system tick ms */
     int16_t  last_rssi;
     int8_t   last_snr;
-    uint8_t  last_ttl;         /* Hop distance indicator */
-    uint32_t packet_count;     /* Total valid mesh packets relayed */
+    uint32_t count;          /* how often this sender was seen */
+    uint8_t  reason;         /* lora_unknown_reason_t */
     bool     valid;
-} lora_p2p_peer_t;
+} lora_unknown_rx_t;
+
+/**
+ * @brief One entry of the mesh NEIGHBOUR table: at what RSSI/SNR a given mesh node hears a given
+ *        sensor directly. src_node == this node's own id (p2p_node_id) means our own direct
+ *        reception; other src_node values come from received NEIGHBOUR beacons (P2P type 0x4).
+ *        Replaces the misnamed v1 lora_p2p_peer_t (which, lacking a sender id, keyed by sensor only).
+ */
+typedef struct {
+    uint16_t src_node;         /* relaying node id (SRC); 0 reserved / unused */
+    uint32_t dev_addr;         /* sensor DevAddr this node hears */
+    int16_t  last_rssi;        /* dBm at which src_node hears the sensor */
+    int8_t   last_snr;         /* dB */
+    uint32_t last_seen_ts;     /* Unix timestamp */
+    uint32_t last_seen_ms;     /* Monotonic system tick ms */
+    uint32_t packet_count;     /* observations folded into this entry */
+    bool     valid;
+} lora_neighbour_t;
 
 /**
  * @brief Get total number of configured LoRa devices.
@@ -235,15 +269,31 @@ void lora_model_resolve_threshold(const lora_device_config_t *dev, const lora_th
 int lora_model_crossed_severity(uint32_t dev_addr, const char *key, float value, bool *has_thresholds);
 
 /**
- * @brief Get total active P2P mesh peers.
+ * @brief This node's own 16-bit mesh id (SRC), derived from the base MAC. Own direct receptions are
+ *        stored in the neighbour table under this id.
  */
-size_t lora_model_get_peer_count(void);
+uint16_t lora_model_own_node_id(void);
 
 /**
- * @brief Get peer entry by index.
- * @return Pointer to peer struct, or NULL if index out of bounds.
+ * @brief Mesh NEIGHBOUR table: at what RSSI/SNR each node (incl. this one) hears each sensor.
  */
-const lora_p2p_peer_t* lora_model_get_peer(size_t index);
+size_t lora_model_get_neighbour_count(void);
+const lora_neighbour_t* lora_model_get_neighbour(size_t index);
+
+/**
+ * @brief UNKNOWN sender table (ring, newest first): senders on the channel we cannot decode.
+ *        Index 0 is the most recently seen entry.
+ */
+size_t lora_model_get_unknown_count(void);
+const lora_unknown_rx_t* lora_model_get_unknown(size_t index);
+
+/**
+ * @brief Test hook: build a valid v2 NEIGHBOUR beacon (real shared key) from the given entries and
+ *        feed it into this node's own RX path, to exercise the beacon receive + merge path over the
+ *        serial console without a second node. entries = count × {DevAddr(4), Rssi(int8), Snr(int8)}.
+ */
+void lora_model_test_inject_neighbour(uint16_t src_node, const uint8_t *entries, uint8_t count,
+                                      bool corrupt_mac);
 
 /**
  * @brief Update the nominal reporting interval for a specific device.
@@ -266,7 +316,8 @@ typedef enum {
 /* Frames of the TX queue (P2P only; LoRaWAN downlinks use the timed RX1 slot of the downlink jobs) */
 typedef enum {
     TX_TYPE_P2P_RETRANSMIT   = 2,
-    TX_TYPE_P2P_TIME         = 3
+    TX_TYPE_P2P_TIME         = 3,
+    TX_TYPE_P2P_NEIGHBOUR    = 4
 } lora_tx_type_t;
 
 /**

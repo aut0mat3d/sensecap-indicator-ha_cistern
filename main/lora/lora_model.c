@@ -46,41 +46,99 @@ static uint8_t              s_dup_idx = 0;
 /* ── Device & Peer Runtime Tracking Tables ──────────────────────────────── */
 
 static lora_device_status_t s_device_status[MAX_LORA_DEVICES];
-static lora_p2p_peer_t      s_peer_table[MAX_LORA_PEERS];
-static size_t               s_peer_count = 0;
+
+/* ── Mesh NEIGHBOUR table (who hears which sensor, how well) ────────────────
+ * Keyed by (src_node, dev_addr). src_node == lora_model_own_node_id() are this node's own direct
+ * receptions (fed into the outgoing NEIGHBOUR beacon); other ids come from received beacons. */
+static lora_neighbour_t s_neighbour_table[MAX_LORA_NEIGHBOURS];
+static size_t           s_neighbour_count = 0;
+
+/* ── UNKNOWN sender ring (senders we cannot decode: discovery / commissioning aid) ──────────────
+ * Newest on top: s_unknown[s_unknown_head] is the most recent; older entries scroll out. */
+static lora_unknown_rx_t s_unknown_table[MAX_LORA_UNKNOWN_RX];
+static size_t            s_unknown_count = 0;   /* number of valid entries (<= MAX_LORA_UNKNOWN_RX) */
+static size_t            s_unknown_head  = 0;   /* index of the newest entry */
+
+uint16_t lora_model_own_node_id(void);  /* forward (defined with the v2 helpers below) */
 
 /**
- * @brief Record or refresh a P2P Mesh peer in the tracking table.
+ * @brief Record or refresh a (node, sensor) observation in the mesh neighbour table.
  */
-static void _record_p2p_peer(uint32_t dev_addr, int16_t rssi, int8_t snr, uint8_t ttl) {
+static void record_neighbour(uint16_t src_node, uint32_t dev_addr, int16_t rssi, int8_t snr) {
     uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
     uint32_t now_utc = (uint32_t)time(NULL);
 
-    /* Search existing entry for this relayed sensor stream */
-    for (size_t i = 0; i < s_peer_count; i++) {
-        if (s_peer_table[i].valid && s_peer_table[i].last_dev_relayed == dev_addr) {
-            s_peer_table[i].last_seen_ms = now_ms;
-            s_peer_table[i].last_seen_ts = now_utc;
-            s_peer_table[i].last_rssi = rssi;
-            s_peer_table[i].last_snr = snr;
-            s_peer_table[i].last_ttl = ttl;
-            s_peer_table[i].packet_count++;
+    for (size_t i = 0; i < s_neighbour_count; i++) {
+        if (s_neighbour_table[i].valid &&
+            s_neighbour_table[i].src_node == src_node &&
+            s_neighbour_table[i].dev_addr == dev_addr) {
+            s_neighbour_table[i].last_seen_ms = now_ms;
+            s_neighbour_table[i].last_seen_ts = now_utc;
+            s_neighbour_table[i].last_rssi = rssi;
+            s_neighbour_table[i].last_snr = snr;
+            s_neighbour_table[i].packet_count++;
             return;
         }
     }
 
-    /* Allocate new peer slot */
-    if (s_peer_count < MAX_LORA_PEERS) {
-        size_t idx = s_peer_count++;
-        s_peer_table[idx].last_dev_relayed = dev_addr;
-        s_peer_table[idx].last_seen_ms = now_ms;
-        s_peer_table[idx].last_seen_ts = now_utc;
-        s_peer_table[idx].last_rssi = rssi;
-        s_peer_table[idx].last_snr = snr;
-        s_peer_table[idx].last_ttl = ttl;
-        s_peer_table[idx].packet_count = 1;
-        s_peer_table[idx].valid = true;
+    size_t idx;
+    if (s_neighbour_count < MAX_LORA_NEIGHBOURS) {
+        idx = s_neighbour_count++;
+    } else {
+        /* Table full: evict the least recently seen entry */
+        idx = 0;
+        for (size_t i = 1; i < MAX_LORA_NEIGHBOURS; i++) {
+            if (s_neighbour_table[i].last_seen_ms < s_neighbour_table[idx].last_seen_ms) idx = i;
+        }
     }
+    s_neighbour_table[idx].src_node = src_node;
+    s_neighbour_table[idx].dev_addr = dev_addr;
+    s_neighbour_table[idx].last_seen_ms = now_ms;
+    s_neighbour_table[idx].last_seen_ts = now_utc;
+    s_neighbour_table[idx].last_rssi = rssi;
+    s_neighbour_table[idx].last_snr = snr;
+    s_neighbour_table[idx].packet_count = 1;
+    s_neighbour_table[idx].valid = true;
+}
+
+/**
+ * @brief Record or refresh an undecodable sender in the UNKNOWN ring (newest on top).
+ */
+static void record_unknown(uint32_t dev_addr, bool has_dev_addr, int16_t rssi, int8_t snr,
+                           lora_unknown_reason_t reason) {
+    uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    uint32_t now_utc = (uint32_t)time(NULL);
+
+    /* Refresh an existing entry for the same DevAddr (keeps the ring compact for repeat senders) */
+    if (has_dev_addr) {
+        for (size_t i = 0; i < s_unknown_count; i++) {
+            if (s_unknown_table[i].valid && s_unknown_table[i].has_dev_addr &&
+                s_unknown_table[i].dev_addr == dev_addr) {
+                s_unknown_table[i].last_seen_ms = now_ms;
+                s_unknown_table[i].last_seen_ts = now_utc;
+                s_unknown_table[i].last_rssi = rssi;
+                s_unknown_table[i].last_snr = snr;
+                s_unknown_table[i].reason = (uint8_t)reason;
+                s_unknown_table[i].count++;
+                s_unknown_head = i;   /* bump to newest */
+                return;
+            }
+        }
+    }
+
+    /* New entry: advance the head (ring), newest on top */
+    s_unknown_head = (s_unknown_count == 0) ? 0 : (s_unknown_head + 1) % MAX_LORA_UNKNOWN_RX;
+    lora_unknown_rx_t *e = &s_unknown_table[s_unknown_head];
+    e->dev_addr = dev_addr;
+    e->has_dev_addr = has_dev_addr;
+    e->last_seen_ms = now_ms;
+    e->last_seen_ts = now_utc;
+    e->last_rssi = rssi;
+    e->last_snr = snr;
+    e->count = 1;
+    e->reason = (uint8_t)reason;
+    e->valid = true;
+    if (s_unknown_count < MAX_LORA_UNKNOWN_RX) s_unknown_count++;
 }
 
 /* ── Anti-Looping Duplicate Cache Helpers ───────────────────────────────── */
@@ -1545,6 +1603,10 @@ static void dl_tx_service(uint32_t now_ms) {
 #define P2P_V2_MAC_LEN      4
 #define P2P_V2_RTX_BODY     20   /* DevAddr(4)+FCnt32(4)+FPort(1)+TTL(1)+UTC(4)+FCntDown(4)+TlvLen(1) = 19; +hdr = 25 offset for TLV */
 
+/* NEIGHBOUR beacon cadence: one every ~5 min with up to ~1 min of jitter so nodes do not lock step */
+#define LORA_NEIGH_BCAST_PERIOD_MS (5UL * 60UL * 1000UL)
+#define LORA_NEIGH_BCAST_JITTER_MS (60UL * 1000UL)
+
 /* This node's 16-bit mesh id (SRC). device_id "AUTO" in lora_globals.json → low 16 bits of the MAC. */
 static uint16_t p2p_node_id(void) {
     static uint16_t id = 0;
@@ -1556,6 +1618,8 @@ static uint16_t p2p_node_id(void) {
     }
     return id;
 }
+
+uint16_t lora_model_own_node_id(void) { return p2p_node_id(); }
 
 /* AES-CTR of the TLV with the shared mesh key; nonce from (dev_addr, 32-bit fcnt) → never repeats */
 static void lora_mesh_cipher_v2(const uint8_t *key, uint32_t dev_addr, uint32_t fcnt32,
@@ -1632,6 +1696,84 @@ void lora_model_test_inject_retransmit(uint32_t dev_addr, uint32_t fcnt32, uint8
     ESP_LOGI(TAG, "[P2P-TEST] queued a %u-byte v2 RETRANSMIT (DevAddr 0x%08lX, FCnt %lu, TTL %u, FCntDown %lu%s) "
              "for the RX path", (unsigned)len, (unsigned long)dev_addr, (unsigned long)fcnt32, ttl,
              (unsigned long)fcnt_down, corrupt_mac ? ", MAC corrupted" : "");
+}
+
+/* ── NEIGHBOUR beacon (type 0x4): "these are the sensors I hear directly, at this RSSI/SNR" ─────
+ * Body: Count(1) · Count × { DevAddr(4) · Rssi(int8) · Snr(int8) }. Bounded so one beacon stays
+ * within a single SF10 frame. */
+#define P2P_V2_NEIGH_ENTRY_LEN   6
+#define P2P_V2_NEIGH_MAX_ENTRIES 20
+
+static size_t p2p_v2_build_neighbour(uint8_t *out, uint16_t src, const uint8_t *entries, uint8_t count) {
+    if (count == 0 || count > P2P_V2_NEIGH_MAX_ENTRIES) return 0;
+    out[0] = P2P_V2_MAGIC;
+    out[1] = (uint8_t)((P2P_V2_VERSION << 4) | P2P_V2_T_NEIGHBOUR);
+    uint16_t net = g_rf_cfg.mesh.network_id;
+    memcpy(&out[2], &src, 2);
+    memcpy(&out[4], &net, 2);
+    out[6] = count;
+    memcpy(&out[7], entries, (size_t)count * P2P_V2_NEIGH_ENTRY_LEN);
+    size_t body_end = 7 + (size_t)count * P2P_V2_NEIGH_ENTRY_LEN;
+    uint8_t mac[4];
+    if (!p2p_v2_mac(g_rf_cfg.mesh.aes_key, out, body_end, mac)) return 0;
+    memcpy(&out[body_end], mac, 4);
+    return body_end + P2P_V2_MAC_LEN;
+}
+
+void lora_model_test_inject_neighbour(uint16_t src_node, const uint8_t *entries, uint8_t count,
+                                      bool corrupt_mac) {
+    if (!entries || count == 0 || count > P2P_V2_NEIGH_MAX_ENTRIES) return;
+    uint8_t buf[256];
+    size_t len = p2p_v2_build_neighbour(buf, src_node, entries, count);
+    if (len == 0 || len > sizeof(s_test_rx_buf)) {
+        ESP_LOGW(TAG, "[P2P-TEST] neighbour build failed (key set? %u entries)", count);
+        return;
+    }
+    if (corrupt_mac) buf[len - 1] ^= 0xFF;
+    memcpy(s_test_rx_buf, buf, len);
+    s_test_rx_len = (uint16_t)len;
+    ESP_LOGI(TAG, "[P2P-TEST] queued a %u-byte v2 NEIGHBOUR beacon (src 0x%04X, %u entries%s) for the RX path",
+             (unsigned)len, src_node, count, corrupt_mac ? ", MAC corrupted" : "");
+}
+
+/* Serialize our own direct-reception entries (src == self) and enqueue a NEIGHBOUR beacon.
+ * Runs in the LoRa task (TX queue owner). Returns false if we hear nothing directly yet. */
+static bool enqueue_neighbour_beacon(uint32_t target_ts_ms) {
+    if (!g_rf_cfg.mesh.enabled) return false;
+    uint16_t self = p2p_node_id();
+    uint8_t entries[P2P_V2_NEIGH_MAX_ENTRIES * P2P_V2_NEIGH_ENTRY_LEN];
+    uint8_t count = 0;
+    for (size_t i = 0; i < s_neighbour_count && count < P2P_V2_NEIGH_MAX_ENTRIES; i++) {
+        if (!s_neighbour_table[i].valid || s_neighbour_table[i].src_node != self) continue;
+        uint32_t da = s_neighbour_table[i].dev_addr;
+        int16_t r = s_neighbour_table[i].last_rssi;
+        int8_t  r8 = (r < -128) ? -128 : ((r > 127) ? 127 : (int8_t)r);
+        memcpy(&entries[count * P2P_V2_NEIGH_ENTRY_LEN], &da, 4);
+        entries[count * P2P_V2_NEIGH_ENTRY_LEN + 4] = (uint8_t)r8;
+        entries[count * P2P_V2_NEIGH_ENTRY_LEN + 5] = (uint8_t)s_neighbour_table[i].last_snr;
+        count++;
+    }
+    if (count == 0) return false;
+
+    int slot = -1;
+    for (size_t i = 0; i < MAX_TX_QUEUE_SIZE; i++) {
+        if (!g_tx_queue[i].valid) { slot = (int)i; break; }
+    }
+    if (slot < 0) return false;
+
+    lora_tx_frame_t *frame = &g_tx_queue[slot];
+    memset(frame, 0, sizeof(lora_tx_frame_t));
+    size_t len = p2p_v2_build_neighbour(frame->raw_payload, self, entries, count);
+    if (len == 0) return false;
+    frame->payload_len = (uint8_t)len;
+    frame->target_timestamp_ms = target_ts_ms;
+    frame->iq_inverted = false;
+    frame->tx_power_dbm = 14;
+    frame->msg_type = TX_TYPE_P2P_NEIGHBOUR;
+    frame->valid = true;
+    ESP_LOGI(TAG, "Enqueued P2P v2 NEIGHBOUR beacon (%u sensor%s heard directly, %u bytes)",
+             count, (count == 1) ? "" : "s", (unsigned)len);
+    return true;
 }
 
 bool lora_model_enqueue_retransmit(uint32_t dev_addr, uint32_t fcnt32, uint8_t fport,
@@ -1803,6 +1945,39 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
             Radio.RxBoosted(0); return;
         }
 
+        /* NEIGHBOUR beacon (type 0x4): Count(1) + Count × { DevAddr(4) · Rssi(int8) · Snr(int8) }.
+         * Learn, per (src node, sensor), at what RSSI/SNR that node hears the sensor directly, and
+         * archive it on the RP2040. Our own direct receptions are tracked separately (src == self). */
+        if (type == P2P_V2_T_NEIGHBOUR) {
+            if (size < P2P_V2_HDR_LEN + 1 + P2P_V2_MAC_LEN) {
+                s_rfd.unknown++;
+                ESP_LOGW(TAG, "[P2P] NEIGHBOUR from node 0x%04X too short (%u B)", src, size);
+                Radio.RxBoosted(0); return;
+            }
+            uint8_t cnt = payload[6];
+            if ((size_t)(P2P_V2_HDR_LEN + 1 + (size_t)cnt * P2P_V2_NEIGH_ENTRY_LEN + P2P_V2_MAC_LEN) != size ||
+                cnt == 0 || cnt > P2P_V2_NEIGH_MAX_ENTRIES) {
+                s_rfd.unknown++;
+                ESP_LOGW(TAG, "[P2P] NEIGHBOUR length mismatch from node 0x%04X (count %u, size %u)", src, cnt, size);
+                Radio.RxBoosted(0); return;
+            }
+            /* Ignore a beacon that claims to be from ourselves (loopback via another relay) */
+            if (src == p2p_node_id()) { Radio.RxBoosted(0); return; }
+
+            ESP_LOGI(TAG, "P2P v2 NEIGHBOUR beacon from node 0x%04X: %u sensor(s) heard directly", src, cnt);
+            for (uint8_t i = 0; i < cnt; i++) {
+                const uint8_t *e = &payload[7 + (size_t)i * P2P_V2_NEIGH_ENTRY_LEN];
+                uint32_t da = 0; memcpy(&da, e, 4);
+                int16_t  er = (int16_t)(int8_t)e[4];
+                int8_t   es = (int8_t)e[5];
+                record_neighbour(src, da, er, es);
+                ESP_LOGI(TAG, "  node 0x%04X hears 0x%08lX at RSSI %d dBm, SNR %d dB", src, (unsigned long)da, er, es);
+            }
+            /* Archive the observation on the RP2040 (per node/sensor, LittleFS snapshot) */
+            rp2040_send_neighbour_obs(src, &payload[7], cnt);
+            Radio.RxBoosted(0); return;
+        }
+
         if (type != P2P_V2_T_RETRANSMIT) {
             ESP_LOGI(TAG, "[P2P] v2 type %u from node 0x%04X not handled in this build (stage 1)", type, src);
             Radio.RxBoosted(0); return;
@@ -1853,10 +2028,12 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
         st->last_snr = snr;
         st->last_fcnt = fcnt16;
         st->rx_count++;
+        st->rx_count_p2p++;
         st->is_p2p_relayed = true;
         st->state = LORA_DEV_ST_ONLINE;
 
-        _record_p2p_peer(rx_dev_addr, rssi, snr, ttl);
+        /* Note: the RSSI/SNR here is the relay(src)->us link, not src->sensor, so it is not a
+         * neighbour (src hears sensor) datum. Who hears which sensor comes from NEIGHBOUR beacons. */
 
         /* Shared downlink counter: adopt a higher value seen in the mesh (highest wins), persist it */
         if (rx_fcnt_down > g_devices[matched_idx].fcnt_down) {
@@ -1951,9 +2128,14 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
             st->is_p2p_relayed = false;
             st->state = LORA_DEV_ST_ONLINE;
             s_rfd.direct++;
+            /* We hear this sensor directly: our own entry in the mesh neighbour table (physical
+             * reception, independent of the MIC check that follows) and the source of our beacon. */
+            record_neighbour(lora_model_own_node_id(), rx_dev_addr, rssi, snr);
         } else {
             s_rfd.unknown++;
             ESP_LOGW(TAG, "Ignored frame from unknown DevAddr: 0x%08lX", (unsigned long)rx_dev_addr);
+            /* Discovery aid: a sender on our channel we have no device for (newest on top). */
+            record_unknown(rx_dev_addr, true, rssi, snr, LORA_UNK_NO_DEVICE);
         }
 
         /* Dispatch RF Diagnostic Event to LVGL Display View */
@@ -2017,6 +2199,8 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
                 if (LORA_UPLINK_MIC_STRICT || st->mic_verified) {
                     ESP_LOGW(TAG, "Uplink MIC mismatch for '%s' (FCnt %u, %u bytes): corrupted frame or foreign device "
                              "with the same DevAddr - dropped", matched->device_name, hdr.fcnt16, size);
+                    /* Keys do not fit: surface it in the discovery table so the operator can spot it. */
+                    record_unknown(rx_dev_addr, true, rssi, snr, LORA_UNK_MIC_FAIL);
                     Radio.RxBoosted(0);
                     return;
                 }
@@ -2359,6 +2543,19 @@ void lora_model_update(void) {
             enqueue_time_broadcast(pending_utc);
         }
 
+        /* Periodic NEIGHBOUR beacon: tell the mesh which sensors we hear directly (RSSI/SNR). Low
+         * rate, jittered so nodes do not lock step; it carries no secrets beyond what the shared
+         * key already protects. The proper gap-finding comes with the CLAIM slot protocol (stage 4). */
+        {
+            static uint32_t s_next_neigh_bcast_ms = 0;
+            if (g_rf_cfg.mesh.enabled && now_ms >= s_next_neigh_bcast_ms) {
+                if (s_next_neigh_bcast_ms != 0) {
+                    enqueue_neighbour_beacon(now_ms + 200 + (esp_random() % 800));
+                }
+                s_next_neigh_bcast_ms = now_ms + LORA_NEIGH_BCAST_PERIOD_MS + (esp_random() % LORA_NEIGH_BCAST_JITTER_MS);
+            }
+        }
+
         /* Downlink jobs: console requests, RX1 transmission of an armed downlink */
         dl_take_request();
         dl_tx_service(now_ms);
@@ -2526,13 +2723,24 @@ const lora_device_status_t* lora_model_get_device_status(size_t index) {
     return &s_device_status[index];
 }
 
-size_t lora_model_get_peer_count(void) {
-    return s_peer_count;
+size_t lora_model_get_neighbour_count(void) {
+    return s_neighbour_count;
 }
 
-const lora_p2p_peer_t* lora_model_get_peer(size_t index) {
-    if (index >= s_peer_count) return NULL;
-    return &s_peer_table[index];
+const lora_neighbour_t* lora_model_get_neighbour(size_t index) {
+    if (index >= s_neighbour_count) return NULL;
+    return &s_neighbour_table[index];
+}
+
+size_t lora_model_get_unknown_count(void) {
+    return s_unknown_count;
+}
+
+/* Index 0 = newest. The ring stores the newest at s_unknown_head and grows backwards. */
+const lora_unknown_rx_t* lora_model_get_unknown(size_t index) {
+    if (index >= s_unknown_count) return NULL;
+    size_t slot = (s_unknown_head + MAX_LORA_UNKNOWN_RX - index) % MAX_LORA_UNKNOWN_RX;
+    return &s_unknown_table[slot];
 }
 
 void lora_model_set_device_interval(uint32_t dev_addr, uint32_t interval_sec) {

@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static const char *TAG = "CMD_RESP";
@@ -606,6 +607,137 @@ static void register_lora_p2p_inject(void) {
     ESP_ERROR_CHECK(esp_console_cmd_register(&cmd));
 }
 
+/* ── lora_rx: dump the local observation tables (known / unknown / neighbours) ────────────────── */
+
+static const char* unk_reason_text(uint8_t r) {
+    switch (r) {
+        case LORA_UNK_NO_DEVICE:   return "no device (unconfigured DevAddr)";
+        case LORA_UNK_MIC_FAIL:    return "MIC fail (wrong nwk_skey)";
+        case LORA_UNK_NOT_LORAWAN: return "not LoRaWAN";
+        default:                   return "?";
+    }
+}
+
+static int cmd_lora_rx(int argc, char **argv) {
+    uint32_t now = (uint32_t)time(NULL);
+    bool all = (argc < 2);
+    bool want_known   = all || strcmp(argv[1], "known") == 0;
+    bool want_unknown = all || strcmp(argv[1], "unknown") == 0;
+    bool want_neigh   = all || strcmp(argv[1], "neighbours") == 0 || strcmp(argv[1], "neighbors") == 0;
+    if (!want_known && !want_unknown && !want_neigh) {
+        printf("Usage: lora_rx [known|unknown|neighbours]\n");
+        return 1;
+    }
+
+    if (want_known) {
+        size_t n = lora_model_get_device_status_count();
+        printf("KNOWN devices (we decode) [%u]:\n", (unsigned)n);
+        for (size_t i = 0; i < n; i++) {
+            const lora_device_status_t *d = lora_model_get_device_status(i);
+            if (!d) continue;
+            uint32_t p2p = d->rx_count_p2p;
+            uint32_t direct = (d->rx_count >= p2p) ? d->rx_count - p2p : 0;
+            long age = d->last_seen_ts ? (long)now - (long)d->last_seen_ts : -1;
+            printf("  0x%08lX %-16s rssi %d snr %d  rx %lu (direct %lu / p2p %lu)  state %d  last %lds ago\n",
+                   (unsigned long)d->dev_addr, d->name, d->last_rssi, d->last_snr,
+                   (unsigned long)d->rx_count, (unsigned long)direct, (unsigned long)p2p, d->state, age);
+        }
+    }
+    if (want_unknown) {
+        size_t n = lora_model_get_unknown_count();
+        printf("UNKNOWN senders (newest first) [%u]:\n", (unsigned)n);
+        for (size_t i = 0; i < n; i++) {
+            const lora_unknown_rx_t *u = lora_model_get_unknown(i);
+            if (!u) continue;
+            long age = u->last_seen_ts ? (long)now - (long)u->last_seen_ts : -1;
+            if (u->has_dev_addr) {
+                printf("  0x%08lX rssi %d snr %d  x%lu  %s  last %lds ago\n",
+                       (unsigned long)u->dev_addr, u->last_rssi, u->last_snr,
+                       (unsigned long)u->count, unk_reason_text(u->reason), age);
+            } else {
+                printf("  (no DevAddr)  rssi %d snr %d  x%lu  %s  last %lds ago\n",
+                       u->last_rssi, u->last_snr, (unsigned long)u->count, unk_reason_text(u->reason), age);
+            }
+        }
+    }
+    if (want_neigh) {
+        uint16_t self = lora_model_own_node_id();
+        size_t n = lora_model_get_neighbour_count();
+        printf("NEIGHBOURS (node hears sensor) [%u], self=0x%04X:\n", (unsigned)n, self);
+        for (size_t i = 0; i < n; i++) {
+            const lora_neighbour_t *v = lora_model_get_neighbour(i);
+            if (!v) continue;
+            long age = v->last_seen_ts ? (long)now - (long)v->last_seen_ts : -1;
+            printf("  node 0x%04X%s hears 0x%08lX  rssi %d snr %d  x%lu  last %lds ago\n",
+                   v->src_node, (v->src_node == self) ? "(self)" : "", (unsigned long)v->dev_addr,
+                   v->last_rssi, v->last_snr, (unsigned long)v->packet_count, age);
+        }
+    }
+    return 0;
+}
+
+static void register_lora_rx(void) {
+    const esp_console_cmd_t cmd = {
+        .command = "lora_rx",
+        .help    = "Dump local observation tables: KNOWN (decoded devices), UNKNOWN senders (ring), NEIGHBOURS (who hears which sensor)",
+        .hint    = "[known|unknown|neighbours]",
+        .func    = &cmd_lora_rx,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&cmd));
+}
+
+/* ── lora_p2p_neighbour: inject a v2 NEIGHBOUR beacon into the RX path (standalone test) ───────── */
+
+static int cmd_lora_p2p_neighbour(int argc, char **argv) {
+    if (argc < 3) {
+        printf("Usage: lora_p2p_neighbour <src_node_hex> <devaddr:rssi:snr> [more...] [corruptmac]\n"
+               "  Builds a v2 NEIGHBOUR beacon with the configured p2p_mesh.aes_key (CMAC) and injects it\n"
+               "  into the RX path, as if a node 'src_node' announced the sensors it hears.\n"
+               "  Example: lora_p2p_neighbour A534 05975DC9:-95:7 01020304:-110:-3\n");
+        return 1;
+    }
+    char *end = NULL;
+    uint32_t src = strtoul(argv[1], &end, 16);
+    if (!end || *end != '\0' || src > 0xFFFF) { printf("Invalid src_node '%s'\n", argv[1]); return 1; }
+
+    uint8_t entries[20 * 6];
+    uint8_t count = 0;
+    bool corrupt = false;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "corruptmac") == 0) { corrupt = true; continue; }
+        if (count >= 20) { printf("too many entries (max 20)\n"); return 1; }
+        char buf[64];
+        strncpy(buf, argv[i], sizeof(buf) - 1);
+        buf[sizeof(buf) - 1] = '\0';
+        char *da_s = strtok(buf, ":");
+        char *r_s  = strtok(NULL, ":");
+        char *s_s  = strtok(NULL, ":");
+        if (!da_s || !r_s || !s_s) { printf("Invalid entry '%s' (want devaddr:rssi:snr)\n", argv[i]); return 1; }
+        uint32_t da = strtoul(da_s, &end, 16); if (!end || *end != '\0') { printf("bad devaddr '%s'\n", da_s); return 1; }
+        long r = strtol(r_s, &end, 10);        if (!end || *end != '\0') { printf("bad rssi '%s'\n", r_s); return 1; }
+        long s = strtol(s_s, &end, 10);        if (!end || *end != '\0') { printf("bad snr '%s'\n", s_s); return 1; }
+        int8_t r8 = (r < -128) ? -128 : ((r > 127) ? 127 : (int8_t)r);
+        memcpy(&entries[count * 6], &da, 4);
+        entries[count * 6 + 4] = (uint8_t)r8;
+        entries[count * 6 + 5] = (uint8_t)(int8_t)s;
+        count++;
+    }
+    if (count == 0) { printf("no entries given\n"); return 1; }
+    lora_model_test_inject_neighbour((uint16_t)src, entries, count, corrupt);
+    printf("Injected NEIGHBOUR beacon; result in the log (tag lora_model).\n");
+    return 0;
+}
+
+static void register_lora_p2p_neighbour(void) {
+    const esp_console_cmd_t cmd = {
+        .command = "lora_p2p_neighbour",
+        .help    = "Inject a built P2P mesh v2 NEIGHBOUR beacon into the RX path (test the beacon receive + merge)",
+        .hint    = "<src_node> <devaddr:rssi:snr> [more...] [corruptmac]",
+        .func    = &cmd_lora_p2p_neighbour,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&cmd));
+}
+
 static void register_lora_dl(void) {
     const esp_console_cmd_t cmd = {
         .command = "lora_dl",
@@ -649,6 +781,8 @@ int indicator_cmd_init(void) {
     register_lora_rf_diag();
     register_lora_dl();
     register_lora_p2p_inject();
+    register_lora_rx();
+    register_lora_p2p_neighbour();
 
     /* 4. Start UART REPL Driver */
     esp_console_dev_uart_config_t hw_config = ESP_CONSOLE_DEV_UART_CONFIG_DEFAULT();
