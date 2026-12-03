@@ -1,14 +1,5 @@
 {
   "format": "IPSO_TLV",
-  "fport_config": [
-    {
-      "fport": 13,
-      "encryption": "partial",
-      "cipher_offset": 1,
-      "key": "app_skey",
-      "payload_offset": 1
-    }
-  ],
   "downlink": {
     "method": "lorawan_class_a",
     "rx1_delay_ms": 1000,
