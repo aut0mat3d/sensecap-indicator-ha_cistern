@@ -5,6 +5,7 @@
 #include "console.hpp"
 #include "data_storage.hpp"
 #include "debug_log.hpp"
+#include "indicator_rp2040.hpp"  /* beep_click() for the `beep` console command */
 #include <Arduino.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,7 +29,8 @@ static int parse_level(const char* txt) {
 
 static void print_help(void) {
     LogSerial.printf("Commands: help | arc_list | arc_dump <key> [raw|hour|day] [hours] [dev|*] | "
-                     "arc_range <key> <raw|hour|day> <from_ts> <to_ts> [dev|*] | arc_stop\r\n");
+                     "arc_range <key> <raw|hour|day> <from_ts> <to_ts> [dev|*] | arc_stop | "
+                     "beep [ms]\r\n");
 }
 
 static void run_line(char* line) {
@@ -45,6 +47,15 @@ static void run_line(char* line) {
         data_storage_console_list();
     } else if (strcasecmp(argv[0], "arc_stop") == 0) {
         data_storage_dump_stop();
+    } else if (strcasecmp(argv[0], "beep") == 0) {
+        /* One-shot confirmation beep over ACM0 (same path as PKT_TYPE_CMD_BEEP_ON).
+         * Default 120 ms; clamped to 10..2000 ms. Non-blocking: beep_click() only
+         * stamps s_click_until_ms, actuated by buzzer_update() on core 0. */
+        long ms = (argc >= 2) ? strtol(argv[1], NULL, 10) : 120;
+        if (ms < 10) ms = 10;
+        if (ms > 2000) ms = 2000;
+        beep_click((uint16_t)ms);
+        LogSerial.printf("BEEP,%ld\r\n", ms);
     } else if (strcasecmp(argv[0], "arc_dump") == 0 && argc >= 2) {
         int level = parse_level(argc >= 3 ? argv[2] : NULL);
         long hours = (argc >= 4) ? strtol(argv[3], NULL, 10) : 24;
