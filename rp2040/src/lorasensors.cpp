@@ -52,6 +52,18 @@ static size_t               g_device_count = 0;
 static lora_decoder_t       g_decoders[MAX_LORA_DECODERS];
 static size_t               g_decoder_count = 0;
 
+/* Shared enum value-map pool: decoder rules with a "value_map" (code -> token) reference a slot here,
+ * so the per-rule struct stays small (only an int8 index) and RP2040 RAM is spared. */
+#define MAX_VALUE_MAPS         4
+#define MAX_VALUE_MAP_ENTRIES  6
+typedef struct {
+    uint8_t count;
+    int32_t codes[MAX_VALUE_MAP_ENTRIES];
+    char    tokens[MAX_VALUE_MAP_ENTRIES][12];
+} value_map_t;
+static value_map_t g_value_maps[MAX_VALUE_MAPS];
+static uint8_t     g_value_map_count = 0;
+
 static inline double round_6dp(double val) {
     return round(val * 1000000.0) / 1000000.0;
 }
@@ -355,6 +367,23 @@ static int8_t lorasensors_get_or_load_decoder(SdFat32 &sd, const char* decoder_n
                 strncpy(r.target_type, "float", sizeof(r.target_type) - 1);
             } else {
                 strncpy(r.target_type, "int", sizeof(r.target_type) - 1);
+            }
+
+            /* Optional enum map (code -> token): stored in the shared pool, referenced by index. */
+            r.value_map_idx = -1;
+            if (rule.containsKey("value_map") && g_value_map_count < MAX_VALUE_MAPS) {
+                JsonObject vm = rule["value_map"].as<JsonObject>();
+                value_map_t &m = g_value_maps[g_value_map_count];
+                m.count = 0;
+                for (JsonPair kv : vm) {
+                    if (m.count >= MAX_VALUE_MAP_ENTRIES) break;
+                    m.codes[m.count] = (int32_t)strtol(kv.key().c_str(), nullptr, 0);
+                    strncpy(m.tokens[m.count], kv.value().as<const char*>() ? kv.value().as<const char*>() : "",
+                            sizeof(m.tokens[0]) - 1);
+                    m.tokens[m.count][sizeof(m.tokens[0]) - 1] = '\0';
+                    m.count++;
+                }
+                if (m.count > 0) r.value_map_idx = (int8_t)g_value_map_count++;
             }
         }
     }
@@ -666,6 +695,7 @@ static void _resolve_threshold_unit(const JsonDocument &doc, int8_t dec_idx, con
 bool lorasensors_load_all(SdFat32 &sd) {
     g_device_count = 0;
     g_decoder_count = 0;
+    g_value_map_count = 0;
     memset(g_device_decoder_map, -1, sizeof(g_device_decoder_map));
     memset(g_device_offsets, 0, sizeof(g_device_offsets));
     memset(g_device_limits, 0, sizeof(g_device_limits));
@@ -1297,6 +1327,24 @@ static void process_and_dispatch_rule(PacketSerial &ps, const lora_device_config
     else if (strcmp(rule->context, "history") == 0) ctx_enum = 2;
     else ctx_enum = 0; // measurement
 
+    // Composite: EM500 "measuring equipment" TLV (0xFF/0x1B, 5 B) -> three diagnostic entities:
+    // rate (3-bit index -> multiplier token) + range_max(int16 LE) + range_min(int16 LE).
+    if (strcmp(rule->datatype, "ipso_meas_equip") == 0) {
+        if (available_bytes < 5) return;
+        static const char *const rate_tok[6] = { "0.01", "0.1", "1", "10", "100", "1000" };
+        uint8_t rc = raw_bytes[0] & 0x07;
+        const char *rt = (rc < 6) ? rate_tok[rc] : "?";
+        int16_t range_max = (int16_t)(raw_bytes[1] | (raw_bytes[2] << 8));
+        int16_t range_min = (int16_t)(raw_bytes[3] | (raw_bytes[4] << 8));
+        float rmin = (float)range_min, rmax = (float)range_max;
+        lora_telemetry_send_dynamic(ps, dev->dev_addr, fcnt, 3, ctx_enum, "measuring_rate", "", rt, strlen(rt) + 1);
+        lora_telemetry_send_dynamic(ps, dev->dev_addr, fcnt, 0, ctx_enum, "range_min", "cm", &rmin, sizeof(float));
+        lora_telemetry_send_dynamic(ps, dev->dev_addr, fcnt, 0, ctx_enum, "range_max", "cm", &rmax, sizeof(float));
+        DBG_LORA_PRINTF(" -> [%s] measuring_equipment: rate %s, range %d..%d cm",
+                        rule->context, rt, range_min, range_max);
+        return;
+    }
+
     // Handle raw byte arrays (e.g. Serial numbers, DevEUI)
     if (strncmp(rule->datatype, "bytes_", 6) == 0) {
         size_t n_bytes = atoi(&rule->datatype[6]);
@@ -1352,6 +1400,22 @@ static void process_and_dispatch_rule(PacketSerial &ps, const lora_device_config
     }
 
     if (!valid) return;
+
+    // Enum map (code -> stable token): emit the token as a string telemetry value and stop here
+    // (no unit conversion / scaling / bounds for an enum). Used e.g. for reset_event (0->normal, 1->reset).
+    if (rule->value_map_idx >= 0 && rule->value_map_idx < (int8_t)g_value_map_count) {
+        const value_map_t &m = g_value_maps[rule->value_map_idx];
+        const char *tok = NULL;
+        for (uint8_t k = 0; k < m.count; k++) {
+            if (m.codes[k] == (int32_t)raw_num) { tok = m.tokens[k]; break; }
+        }
+        char fallback[16];
+        if (!tok) { snprintf(fallback, sizeof(fallback), "code_%ld", (long)raw_num); tok = fallback; }
+        DBG_LORA_PRINTF(" -> [%s] %s: %s (enum)", rule->context, rule->key, tok);
+        lora_telemetry_send_dynamic(ps, dev->dev_addr, fcnt, 3, ctx_enum,
+                                    rule->key, rule->target_unit, tok, strlen(tok) + 1);
+        return;
+    }
 
     // ── STEP 1: Driver Hardware Bounds (Stage 1 Gate) ───────────────────
     if (rule->has_bounds) {
@@ -1593,6 +1657,8 @@ void lorasensors_process_raw_frame(PacketSerial &ps, const uint8_t *buffer, size
                 i += 4;
             } else if (strcmp(matched_rule->datatype, "ipso_history") == 0 && i + 5 < frm_len) {
                 i += 6;
+            } else if (strcmp(matched_rule->datatype, "ipso_meas_equip") == 0 && i + 5 <= frm_len) {
+                i += 5;   /* TLV id+type already consumed; 5-byte payload */
             } else {
                 break;
             }

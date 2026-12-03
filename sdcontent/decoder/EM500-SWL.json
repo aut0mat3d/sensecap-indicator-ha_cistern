@@ -125,6 +125,25 @@
       "datatype": "bytes_8",
       "target_type": "hex",
       "context": "diagnostic"
+    },
+    {
+      "fport": 0,
+      "channel": "0xFF",
+      "type": "0xFE",
+      "key": "reset_event",
+      "unit": "",
+      "datatype": "uint8",
+      "context": "diagnostic",
+      "value_map": { "0": "normal", "1": "reset" }
+    },
+    {
+      "fport": 0,
+      "channel": "0xFF",
+      "type": "0x1B",
+      "key": "measuring_equipment",
+      "unit": "",
+      "datatype": "ipso_meas_equip",
+      "context": "diagnostic"
     }
   ]
 }

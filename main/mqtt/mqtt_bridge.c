@@ -118,6 +118,7 @@ typedef struct {
     uint8_t  kind;               /* entity_kind_t */
     bool     known;              /* value type (and unit) known: discovery can be published */
     bool     is_numeric;
+    uint8_t  context;            /* telemetry context: 0 measurement, 1 diagnostic (HA entity_category) */
     bool     cfg_published;      /* discovery sent on the current connection */
     char     unit[12];           /* unit as sent by the RP2040 */
     uint32_t expire_after_sec;
@@ -411,7 +412,9 @@ static void publish_discovery(mqtt_entity_t *e) {
         if (cls.device_class) cJSON_AddStringToObject(root, "device_class", cls.device_class);
         if (cls.state_class) cJSON_AddStringToObject(root, "state_class", cls.state_class);
         if (cls.unit[0]) cJSON_AddStringToObject(root, "unit_of_measurement", cls.unit);
-        if (e->kind != ENT_VALUE) cJSON_AddStringToObject(root, "entity_category", "diagnostic");
+        /* Read-only status (RSSI/SNR, or any decoder key with context "diagnostic") lands under HA's
+         * Diagnostic section - no separate MQTT topic needed, same base_topic. */
+        if (e->kind != ENT_VALUE || e->context == 1) cJSON_AddStringToObject(root, "entity_category", "diagnostic");
         if (e->expire_after_sec > 0 && !is_local_dev(e->dev_addr)) {
             cJSON_AddNumberToObject(root, "expire_after", e->expire_after_sec);
         }
@@ -874,10 +877,12 @@ static void on_telemetry(const q_item_t *it) {
             break;
     }
 
-    /* First value (or a changed unit / type) completes the entity: (re)publish its discovery */
-    if (!e->known || e->is_numeric != numeric || strcmp(e->unit, it->telem.unit) != 0) {
+    /* First value (or a changed unit / type / context) completes the entity: (re)publish discovery */
+    if (!e->known || e->is_numeric != numeric || strcmp(e->unit, it->telem.unit) != 0 ||
+        e->context != it->telem.context) {
         e->known = true;
         e->is_numeric = numeric;
+        e->context = it->telem.context;
         strlcpy(e->unit, it->telem.unit, sizeof(e->unit));
         e->cfg_published = false;
     }

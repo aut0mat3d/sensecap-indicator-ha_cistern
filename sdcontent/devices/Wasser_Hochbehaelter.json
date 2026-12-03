@@ -117,12 +117,16 @@
     }
   },
   "mqtt": {
-    "depth":       { "alarm": true },
-    "volume":      {},
-    "flowrate":    { "alarm": true },
-    "battery_soc": { "alarm": true },
-    "rssi":        {},
-    "snr":         {}
+    "depth":          { "alarm": true },
+    "volume":         {},
+    "flowrate":       { "alarm": true },
+    "battery_soc":    { "alarm": true },
+    "rssi":           {},
+    "snr":            {},
+    "reset_event":    {},
+    "measuring_rate": {},
+    "range_min":      {},
+    "range_max":      {}
   },
   "display_config": {
     "unit_system": "metric",

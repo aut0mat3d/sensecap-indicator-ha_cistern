@@ -213,6 +213,7 @@ typedef struct {
     float   val_min;
     float   val_max;
     bool    has_bounds;
+    int8_t  value_map_idx;        /* index into the shared enum value-map pool, -1 = none */
 } decoder_rule_t;
 
 typedef struct {
