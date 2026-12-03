@@ -74,6 +74,12 @@ confirmed: next uplink FCtrl.ACK ─► delivered │ no ACK ─► next attempt
   up to a ceiling (1 000 000, or 65535 with the decoder `fcnt16` flag), then gives up and alerts. The
   search never moves the sensor's counter by more than one gap, so it cannot lock the device out.
   `lora_dl fcntset <device> <n>` seeds / corrects the stored value (e.g. after an SD swap).
+  **Milesight support confirmed (2026-12-03):** the EM500 counter is **32-bit**, rebuilt from the 16 bits on
+  air against its internal counter; in ABP it is **not cleared on reboot** (so never restart low); the sensor
+  is **1.0.x only**, i.e. a **single `FCntDown`** for all FPorts (no 1.1 NFCntDown/AFCntDown). 65536 is only a
+  band change in the 32-bit value, so the counter may climb past it and the ascending search recovers it after
+  an SD loss in any band. The 2^32 wrap is unreachable in practice (downlinks are rare; ≈ 8000 years at 1/min),
+  so it is not handled.
 * Console: `lora_dl <device> <fport|-> <hex|-> [confirmed|unconfirmed] [key=app|nwk|none|<32 hex>]
   [fcnt=<n>] [retries=] [delay=] [preamble=] [power=]`, `lora_dl status`, `lora_dl cancel <device|all>`.
 

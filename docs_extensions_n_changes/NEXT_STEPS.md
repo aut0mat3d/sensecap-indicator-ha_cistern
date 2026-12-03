@@ -239,11 +239,20 @@ too** (now 10002). Both counters are non-volatile; only a factory reset / new AB
 * Upper bound: 2^32 − 1 (4 294 967 295). The 16-bit boundary 65536 is no limit in the reference stack as long as
   the sender uses the true 32-bit value for MIC / encryption. Reserve from 10002 at +1 per downlink: 55 533
   downlinks until the 16-bit boundary (years), 4.29 × 10^9 in total.
-* Not verifiable without risk: the EM500 firmware itself at the 65536 crossing (Milesight code is closed). Only
-  a spare sensor on the bench (push the counter across 65536 in 4–5 confirmed steps) or Milesight support can
-  prove it. Design consequence: guessing never sprints – candidates 16383 / 32766 / 49149 / 65532 (high word 0)
-  cover every N in 0..65531 with at most 4 attempts, each accepted guess raises N by < 16384, never across
-  65536; after 4 misses: stop and alert (factory reset / ToolBox needed), no further climbing.
+* **CONFIRMED by Milesight support (2026-12-03):** the EM500 uses a **32-bit** counter and rebuilds the full
+  value from the 16 bits on air against its internal counter (as the reference stack does); in **ABP the FCnt
+  is not cleared**, so after a reboot low FCnts (1, 2) are rejected — you must never restart the downlink
+  counter low. The EM500 is **LoRaWAN 1.0.x only (no 1.1)**, so there is a **single `FCntDown`** for all FPorts
+  (no NFCntDown / AFCntDown split). This matches our design exactly (own persisted counter, highest-wins,
+  never restart at 1, ascending search with spacing < gap). The earlier "65536 crossing unverifiable" worry is
+  thereby resolved: the 65536 boundary is just a band change in the 32-bit counter, handled by the rebuild —
+  the counter may climb past it. The ascending search (spacing 16000 < 16384, up to 1e6) therefore recovers
+  the device's counter after an SD loss **even if it has crossed 65536** (we send the full 32-bit guess, so the
+  MIC matches in whichever band the device is in; verified by working the band arithmetic).
+* **Overflow at 2^32?** Milesight did not say what happens at the 32-bit wrap. In practice it is unreachable:
+  the downlink counter only increments when *we* send a downlink, which is rare; even at a generous 1/min it
+  would take ≈ 8000 years to reach 2^32. So we neither handle nor need to handle a 2^32 wrap; the 1e6 search
+  ceiling is far below it and more than enough.
 * The rejected policy "FCntDown = FCntUp" would have pushed the counter to 65536 within months (uplink 24k
   after ~84 days) – good that it is replaced by an own counter.
 

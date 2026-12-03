@@ -30,6 +30,11 @@ a full MAC-layer implementation.
   bit) or unconfirmed, with a configurable preamble, TX power and retries. **FCntDown** is this node's
   own per-device counter (persisted on FAT32, highest-wins across the mesh, bounded ascending search
   on repeated no-ACK). Modular per vendor via the decoder `downlink` block.
+  *Milesight support confirmed (2026-12-03) for the EM500:* 32-bit counter rebuilt from the 16 bits on air;
+  ABP counter **not cleared on reboot** (never restart low); **1.0.x only → a single `FCntDown`** for all
+  FPorts (no 1.1 NFCntDown/AFCntDown split). 65536 is only a band change in the 32-bit value (the counter may
+  cross it; the search recovers any band after an SD loss). The 2^32 wrap is unreachable in practice (downlinks
+  are rare — ≈ 8000 years at one per minute), so it is not handled. Details: NEXT_STEPS "FCntDown".
 * **Works for 1.0.2 and 1.0.3 uplinks**: the parser is version-agnostic because it skips FOpts by
   length instead of assuming a fixed FHDR size. (Our EM500 sends a 1.0.3 MAC command every uplink —
   see §4 / §5.)
