@@ -170,11 +170,17 @@ static bool _post_event(int32_t id, const void *data, size_t size, uint32_t time
 }
 
 
+/* Set true by the comm task once the UART driver is installed. Before that, any
+ * premature send is dropped, so ESP-IDF does not log "uart driver error" at boot
+ * (a caller may reach a send before the comm task has run uart_driver_install). */
+static volatile bool s_uart_ready = false;
+
 /**
  * @brief Thread-safe drop-in replacement for uart_write_bytes.
  */
 static int _uart_write_safe(uart_port_t uart_num, const void *src, size_t size) {
     if (!src || size == 0) return -1;
+    if (!s_uart_ready) return -1; /* comm UART driver not installed yet */
     if (!s_uart_tx_mutex) {
         return uart_write_bytes(uart_num, src, size);
     }
@@ -733,6 +739,7 @@ static void esp32_rp2040_comm_task(void* arg) {
     ESP_ERROR_CHECK(uart_set_rx_full_threshold(ESP32_COMM_PORT_NUM, RP2040_UART_RX_FULL_THRESHOLD));
     ESP_ERROR_CHECK(uart_set_pin(ESP32_COMM_PORT_NUM, ESP32_RP2040_TXD, ESP32_RP2040_RXD,
                                  ESP32_RP2040_RTS, ESP32_RP2040_CTS));
+    s_uart_ready = true; /* driver installed: _uart_write_safe may transmit from here on */
 
     _cmd_send(PKT_TYPE_CMD_POWER_ON, NULL, 0);
 	/* Announce ESP32 to RP2040 immediately: triggers SD check & config push */

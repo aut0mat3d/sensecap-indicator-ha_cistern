@@ -54,11 +54,14 @@ typedef struct __attribute__((packed)) {
 
 /** Per-level segment bookkeeping (RAM) */
 typedef struct {
-    uint32_t first_seq;     /// Oldest existing segment number
-    uint32_t last_seq;      /// Newest segment number (append target)
-    uint32_t last_records;  /// Records in the newest segment
-    uint32_t keep_records;  /// Retention: records to keep at least (0 = level disabled)
-    bool     has_segments;  /// At least one segment exists
+    uint32_t first_seq;        /// Oldest existing segment number
+    uint32_t last_seq;         /// Newest segment number (append target)
+    uint32_t last_records;     /// Records in the newest segment
+    uint32_t keep_records;     /// Retention: records to keep at least (0 = level disabled)
+    uint32_t newest_first_ts;  /// ts of the first record in the newest segment (0 = unknown);
+                               /// lets arc_scan_range skip old segments without any file I/O
+                               /// when the requested window lies within the newest segment
+    bool     has_segments;     /// At least one segment exists
 } arc_level_state_t;
 
 /** One archived data point of one device */

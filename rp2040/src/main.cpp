@@ -567,7 +567,11 @@ static void handle_packet(const uint8_t* buffer, size_t size)
 
             File32 f = sd_card_get_fs().open(file_path, O_READ);
             if (!f) {
-                LogSerial.printf("RP2040: File not found or read error: %s\r\n", file_path);
+                /* A missing /gui/lang/ file is an expected optional override - the builtin
+                 * EN/DE strings cover the UI - so it is silenced; other missing files still log. */
+                if (strncmp(file_path, "/gui/lang/", 10) != 0) {
+                    LogSerial.printf("RP2040: File not found or read error: %s\r\n", file_path);
+                }
                 res_buf[1] = 0;
                 memcpy(&res_buf[2], &chunk_len, sizeof(chunk_len));
                 memcpy(&res_buf[4], &total, sizeof(total));

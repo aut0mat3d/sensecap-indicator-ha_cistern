@@ -51,6 +51,8 @@ typedef struct {
     uint32_t max_size;
 } seg_scan_ctx_t;
 
+static uint32_t record_ts(const uint8_t* rec);
+
 static bool parse_segment_name(const char* name, uint32_t* seq) {
     /* Expected: 8 hex digits + ".bin" */
     if (strlen(name) != 12 || strcmp(&name[8], ".bin") != 0) return false;
@@ -101,6 +103,7 @@ bool arc_channel_scan(arc_channel_t* ch) {
         st->first_seq = sc.found ? sc.min_seq : 0;
         st->last_seq = sc.found ? sc.max_seq : 0;
         st->last_records = 0;
+        st->newest_first_ts = 0;
         if (sc.found) {
             size_t rec_size = arc_record_size((arc_level_t)l);
             st->last_records = sc.max_size / rec_size;
@@ -110,6 +113,14 @@ bool arc_channel_scan(arc_channel_t* ch) {
                 st->last_records = arc_records_per_segment((arc_level_t)l);
                 LogSerial.printf("[ARCHIVE] %s: partial record in segment %08lX, starting a new one\r\n",
                                  dir, (unsigned long)st->last_seq);
+            }
+            /* Cache the first record's ts of the newest segment for the scan fast path.
+             * One extra read at boot; stays valid because retention only drops old segments. */
+            char seg_path[96];
+            build_segment_path(ch, (arc_level_t)l, st->last_seq, seg_path, sizeof(seg_path));
+            uint8_t first_rec[sizeof(arc_agg_record_t)];
+            if (littlefs_driver_read_at(seg_path, 0, first_rec, rec_size) == (int32_t)rec_size) {
+                st->newest_first_ts = record_ts(first_rec);
             }
         }
     }
@@ -148,10 +159,14 @@ bool arc_append(arc_channel_t* ch, arc_level_t level, const void* record) {
         st->last_seq = 0;
         st->last_records = 0;
         st->has_segments = true;
+        st->newest_first_ts = 0;  /* new segment: disable scan fast path until the first record lands */
     } else if (st->last_records >= cap) {
         st->last_seq++;
         st->last_records = 0;
+        st->newest_first_ts = 0;
     }
+
+    bool first_in_segment = (st->last_records == 0);
 
     char path[96];
     build_segment_path(ch, level, st->last_seq, path, sizeof(path));
@@ -159,6 +174,14 @@ bool arc_append(arc_channel_t* ch, arc_level_t level, const void* record) {
         return false;
     }
     st->last_records++;
+
+    /* First record that successfully landed in the newest segment: cache its ts so
+     * arc_scan_range can skip older segments without any file I/O. Set only after a
+     * successful write, so a failed append never leaves a stale (too-old) hint that
+     * would make the fast path miss the previous segment. */
+    if (first_in_segment) {
+        st->newest_first_ts = record_ts((const uint8_t*)record);
+    }
 
     enforce_retention(ch, level);
     return true;
@@ -194,14 +217,41 @@ size_t arc_scan_range(arc_channel_t* ch, arc_level_t level, uint32_t from_ts, ui
     uint8_t rec[sizeof(arc_agg_record_t)];
     size_t visited = 0;
 
-    for (uint32_t seq = st->first_seq; seq <= st->last_seq; seq++) {
+    /* Find the first segment that can hold records >= from_ts, so the scan opens only
+     * segments that actually overlap [from_ts, to_ts) — every segment left of it lies
+     * entirely before the window. A segment open/probe is an lfs metadata walk and the
+     * dominant cost of a chart query, so this is where the time is won.
+     *   Fast path: the window starts within the newest segment (from_ts >= its first
+     *     record ts) -> start at last_seq with zero probes. newest_first_ts == 0 = unknown.
+     *   Otherwise: binary-search by each segment's first-record ts. Segments are appended in
+     *     time order, so first-record ts is monotonic in seq -> log2(N) probes instead of a
+     *     linear skip that re-probes every old segment even when none can be skipped. */
+    uint32_t start_seq;
+    if (st->newest_first_ts != 0 && from_ts >= st->newest_first_ts) {
+        start_seq = st->last_seq;
+    } else {
+        /* Largest seq whose first record ts <= from_ts: the segment that can contain from_ts.
+         * Everything left of it is entirely older (first_ts monotonic in seq). Probing the
+         * first record (read_at at offset 0) costs a single lfs open — no lfs_stat — half the
+         * cost of reading the last record, and the segment's byte size is not needed. */
+        uint32_t lo = st->first_seq, hi = st->last_seq;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo + 1) / 2;   /* upper mid so lo can advance to mid */
+            char mpath[96];
+            build_segment_path(ch, level, mid, mpath, sizeof(mpath));
+            bool got = (littlefs_driver_read_at(mpath, 0, rec, rec_size) == (int32_t)rec_size);
+            if (got && record_ts(rec) <= from_ts) {
+                lo = mid;        /* mid starts at/before the window: it is a candidate start */
+            } else {
+                hi = mid - 1;    /* mid starts after the window (or is unreadable): go older */
+            }
+        }
+        start_seq = lo;
+    }
+
+    for (uint32_t seq = start_seq; seq <= st->last_seq; seq++) {
         char path[96];
         build_segment_path(ch, level, seq, path, sizeof(path));
-
-        /* Skip segments that end before the requested range (cheap: one record read) */
-        if (seq < st->last_seq && read_segment_last(path, rec_size, rec) && record_ts(rec) < from_ts) {
-            continue;
-        }
 
         lfs_file_handle_t f = littlefs_driver_open_read(path);
         if (!f) continue;

@@ -3,9 +3,26 @@
 Living document: status, running verifications, next feature and backlog. Update it at the end of a
 session; remove items once they are committed and verified.
 
-Last update: 2026-11-20. **Beta 2** (commit "feat: beta 2 ..."): the fixes of section 1 are verified, the
+Last update: 2026-12-06. **rc1** (section 0): chart-query blocking + two boot-log-noise fixes, flashed
+and baked on the listener. **Beta 2** (commit "feat: beta 2 ..."): the fixes of section 1 are verified, the
 detail page of section 3 is verified on the test unit, `interval_sec` (3.4) still needs its field test. The outdated upstream
 `TASKS.md` and the archived `docs_extensions_n_changes/old/` were removed (git history keeps them).
+
+---
+
+## 0. Log-analysis fixes of 2026-12-06 — tag `rc1` (committed, verified on device)
+
+Three independent findings from a log review, all flashed and baked ~3 h on the listener (steady state:
+chart queries fast, no resets, no UART errors, no stray log lines, flushes healthy).
+
+| Area | Files | What / why |
+|---|---|---|
+| Chart query blocked the UART loop | `rp2040/src/archive_store.cpp/.hpp` | `arc_scan_range` opened every segment from the oldest and skip-probed each one (an lfs metadata walk, ≈55–60 ms each); the recurring 5-minute Zone 2 GRID query took up to 311 ms and stalled loop1 (RX/TX/SD). Fix: a RAM hint `newest_first_ts` lets a recent window start at the newest segment with **zero** file I/O (24/7 hot path, measured 311 ms → 22–27 ms); older windows binary-search the start segment by first-record ts (probe at offset 0 = one open, no `lfs_stat`) instead of a linear skip (boot full-span 482 ms → 237 ms, 7-day LTTB ≈1100 ms → ≈550 ms). Semantics unchanged; the hint is cleared on segment creation and set only after a successful append, so a failed write never leaves a stale (too-old) hint. |
+| Boot "uart driver error" noise | `main/rp2040/rp2040.c` | A send could reach `_uart_write_safe` before `esp32_rp2040_comm_task` installed the UART driver, which ESP-IDF logged as a driver error. A `volatile bool s_uart_ready` guard drops such early sends; set once right after `uart_set_pin`. |
+| Missing `/gui/lang/` override logged as error | `rp2040/src/main.cpp` | A missing optional language file in the READ_FILE handler logged "File not found or read error"; builtin EN/DE cover the UI, so these are expected. Silenced for the `/gui/lang/` prefix only; every other missing file still logs. |
+
+Not changed on purpose: LTTB level selection still reads raw for the full 7-day width (quality/cost
+tradeoff, only on a user-opened 7-day graph).
 
 ---
 
