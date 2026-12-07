@@ -18,6 +18,12 @@ extern "C" {
  */
 int broker_view_init(void);
 
+/**
+ * @brief Open the broker modal and auto-scroll its body ~24 s (render-performance self-test;
+ *        read the resulting [RENDER] window for the scroll frame rate). Debug/diagnostics only.
+ */
+void broker_view_scrolltest(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -68,12 +68,24 @@ static void _field_clicked_cb(lv_event_t *e) {
     lv_obj_move_foreground(s_kb);
 }
 
+/* Make a row flat: no background fill / radius (expensive to redraw while scrolling), just a thin
+ * bottom divider for structure. Keeps the page light so full-viewport scroll redraws stay cheap. */
+static void _flatten_row(lv_obj_t *p) {
+    lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_opa(p, LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_radius(p, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_pad_all(p, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_width(p, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_side(p, LV_BORDER_SIDE_BOTTOM, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_color(p, lv_color_hex(0x303840), LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_border_opa(p, LV_OPA_70, LV_PART_MAIN | LV_STATE_DEFAULT);
+}
+
 /* A labelled text field row in the flex body; returns the textarea. */
 static lv_obj_t *_make_field(const char *label_key, bool numeric, bool password, uint16_t maxlen) {
     lv_obj_t *panel = lv_obj_create(s_body);
     lv_obj_set_size(panel, 440, 44);
-    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_pad_all(panel, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
+    _flatten_row(panel);
 
     lv_obj_t *lbl = lv_label_create(panel);
     lv_label_set_text(lbl, _T(label_key));
@@ -96,8 +108,7 @@ static lv_obj_t *_make_field(const char *label_key, bool numeric, bool password,
 static lv_obj_t *_make_switch(const char *label_key) {
     lv_obj_t *panel = lv_obj_create(s_body);
     lv_obj_set_size(panel, 440, 44);
-    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_pad_all(panel, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
+    _flatten_row(panel);
 
     lv_obj_t *lbl = lv_label_create(panel);
     lv_label_set_text(lbl, _T(label_key));
@@ -408,8 +419,7 @@ static void _ensure_modal(void) {
     /* Search button */
     lv_obj_t *searchp = lv_obj_create(s_body);
     lv_obj_set_size(searchp, 440, 52);
-    lv_obj_remove_flag(searchp, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_pad_all(searchp, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
+    _flatten_row(searchp);
     lv_obj_t *search = lv_button_create(searchp);
     lv_obj_set_size(search, 240, 44);
     lv_obj_center(search);
@@ -445,6 +455,34 @@ static void _show_modal(void) {
     _load_fields();
     lv_obj_remove_flag(s_modal, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_modal);
+}
+
+/* ── Autonomous scroll self-test (for render-perf measurement via [RENDER]) ──── */
+
+static void _scroll_exec(void *obj, int32_t v) {
+    lv_obj_scroll_to_y((lv_obj_t *)obj, v, LV_ANIM_OFF);
+}
+
+/* Open the modal and animate its body scrolling up/down for ~24 s, so the [RENDER] 30 s window
+ * captures the real scroll frame rate without anyone touching the screen. */
+void broker_view_scrolltest(void) {
+    lv_port_sem_take();
+    _ensure_modal();
+    _load_fields();
+    lv_obj_remove_flag(s_modal, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_modal);
+
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_body);
+    lv_anim_set_exec_cb(&a, _scroll_exec);
+    lv_anim_set_values(&a, 0, 500);          /* clamped to the real scroll range */
+    lv_anim_set_duration(&a, 1200);
+    lv_anim_set_playback_duration(&a, 1200);
+    lv_anim_set_repeat_count(&a, 10);        /* ~10 * 2.4 s ≈ 24 s of continuous scrolling */
+    lv_anim_start(&a);
+    lv_port_sem_give();
+    ESP_LOGI(TAG, "scrolltest started (~24s)");
 }
 
 static void _view_event_handler(void *handler_args, esp_event_base_t base, int32_t id, void *event_data) {

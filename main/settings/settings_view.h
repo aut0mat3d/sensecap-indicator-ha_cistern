@@ -20,6 +20,8 @@ typedef enum {
 
 int settings_view_init(void);
 void settings_view_show(void);
+/** Open the settings modal and select a tile page (0 = page 1, 1 = page 2). */
+void settings_view_show_tile(uint8_t tile_index);
 
 #ifdef __cplusplus
 }

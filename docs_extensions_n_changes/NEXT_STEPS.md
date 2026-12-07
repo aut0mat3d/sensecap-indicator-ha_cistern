@@ -3,7 +3,9 @@
 Living document: status, running verifications, next feature and backlog. Update it at the end of a
 session; remove items once they are committed and verified.
 
-Last update: 2026-12-07. **rc5** (section 0e): MQTT broker settings GUI (broker modal editing
+Last update: 2026-12-07. **rc6** (section 0f): touch/scroll fix (FT5x06 kept in Active scan) — **user-
+confirmed smooth/acceptable** — plus a `screenshot` + `goto` console tooling and a refreshed `assets/`
+screenshot set. **rc5** (section 0e): MQTT broker settings GUI (broker modal editing
 `/config/mqtt.json`, write-back via UART 0x4A, LAN broker search via mDNS incl. HA-host fallback).
 **rc4**: bar_scale_mode persistence moved to `/gui/storage/prefs.json` + load-timing fix.
 **rc3** (section 0c): display brightness day-curve + learning + night-off
@@ -13,6 +15,44 @@ cycling, footer readout, SD-persisted default (FOC). **rc1** (section 0): chart-
 boot-log-noise fixes, flashed and baked on the listener. **Beta 2** (commit "feat: beta 2 ..."): the fixes of section 1 are verified, the
 detail page of section 3 is verified on the test unit, `interval_sec` (3.4) still needs its field test. The outdated upstream
 `TASKS.md` and the archived `docs_extensions_n_changes/old/` were removed (git history keeps them).
+
+---
+
+## 0f. Touch/scroll fix + screenshot/goto tooling of 2026-12-07 — tag `rc6`
+
+**Touch/scroll fix (user-confirmed).** The sluggish/stepwise scrolling and the missed horizontal
+settings-tileview swipe (open item from 0e) were **not** a rendering problem. A touch diagnostic in
+`main/lv_port.c` (`touchpad_read` + the `[RENDER]` line: pressed reads, duplicate-coordinate reads, max
+per-read jump) measured the old firmware at `tp reads 314, dup 234, jump max 60 px` → **75 % of reads
+returned the previous coordinate**. LVGL polls the indev at ~100 Hz; 75 % dup = the FT5x06 updated at
+~25 Hz, the **Monitor-mode** rate (`1000/PERIODMONITOR`, PERIODMONITOR=40 ms): the controller dropped
+into the slow Monitor scan during drags → coarse ~60 px steps.
+
+Cause: `components/i2c_devices/touch_panel/ft5x06.c` `ft5x06_init()` set PERIODACTIVE / TIME_ENTER_MONITOR
+/ PERIODMONITOR but **never wrote `ID_G_CTRL` (0x86)**, leaving auto-switch-to-Monitor at its default.
+Fix: write `ID_G_CTRL = 0` (keep Active scan, never auto-enter Monitor) and raise `TIME_ENTER_MONITOR`
+to 255 s as a safeguard; PERIODACTIVE stays 12 ms (~83 Hz). Boot clean, `touch read errors 0`. The user
+confirmed scrolling is now smooth and the device is cleanly operable; phone-speed flicking is not
+reachable (old controller + ~100 Hz poll is the ceiling), which is acceptable. Revert = drop the two
+register writes. The `[RENDER]` touch counters stay in (cheap, useful).
+
+**Screenshot + goto console tooling.** `screenshot [step]` (`main/display/screenshot.c`, own 8 KB task)
+snapshots the on-screen page (active screen, or the top-layer modal when shown) as RGB888 and streams it
+base64 to the console (`SHOT_BEGIN … SHOT: … SHOT_END` + CRC32); `scripts/decode_screenshot.py <log>`
+makes a PNG (stdlib only, BGR→RGB, CRC-checked). Needs `CONFIG_LV_USE_SNAPSHOT=y`. `goto <page>` opens a
+named page from the console (`settings`, `settings2`, `lora`, `alarm`, `sd`, `thresholds`, `leveldetail`,
+`battery`, `display`, `broker`, `wifi`) via `lv_async_call` / `VIEW_EVENT_SCREEN_START`, so screenshots
+(or a future PC helper tool — user's intent) reach any page without a finger. Needed a public
+`settings_view_show_tile()` and reused the public openers (`lora_diag_view_show`, `alarm_view_show`,
+`sd_view_show`, `device_config_controller_open_thresholds`, `key_detail_view_show[_ex]`). Documented in
+OVERVIEW_ESP32 "Touch / Screenshots".
+
+**`assets/` refreshed.** Removed the 6 old upstream HA/MQTT screenshots; added a current set captured with
+the new tool (full 480×480): `settings_1/2`, `lora_diagnostics`, `alarms`, `alarm_settings` (depth
+thresholds), `sd_management`, `level_detail` (flow/level 24 h), and `cistern_view` (main page, 10 min
+after reboot). **Not captured:** a dedicated "time settings" page — no standalone opener was found; ask
+the user where it lives (likely part of WiFi/SNTP or display). The README/GitHub page that references
+these is a later task.
 
 ---
 
@@ -27,10 +67,8 @@ LAN broker search via `espressif/mdns` (`_mqtt._tcp`) + HA-host fallback (`_home
 with default 1883, labelled "HA:"). i18n `broker.*` EN+DE. Verified: save path (status=1, mqtt.json
 written), mDNS query runs (0 found here — no broker advertises `_mqtt._tcp`; HA does advertise itself).
 
-Open: **touch/scroll responsiveness** is poor (user report rc5): the broker page scrolls sluggishly/
-stepwise, and the settings tileview swipe to page 2 needs a full-width swipe and often misses. Appears
-system-wide (not only the new modal) — investigate LVGL lock-hold / input read rate / background load
-(see `[RENDER]` stats: earlier lock hold max 38 ms, render max 62 ms).
+Resolved: **touch/scroll responsiveness** — fixed and user-confirmed; see **section 0f** (the FT5x06 was
+dropping into Monitor-mode scan during drags).
 
 ---
 

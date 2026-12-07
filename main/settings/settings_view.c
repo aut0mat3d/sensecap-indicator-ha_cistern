@@ -186,6 +186,13 @@ void settings_view_show(void) {
     lv_obj_move_foreground(s_settings_modal);
 }
 
+void settings_view_show_tile(uint8_t tile_index) {
+    settings_view_show();
+    if (s_settings_tileview) {
+        lv_tileview_set_tile_by_index(s_settings_tileview, tile_index, 0, LV_ANIM_OFF);
+    }
+}
+
 static void settings_style_card(lv_obj_t *card, lv_color_t color) {
     lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(card, color, LV_PART_MAIN | LV_STATE_DEFAULT);

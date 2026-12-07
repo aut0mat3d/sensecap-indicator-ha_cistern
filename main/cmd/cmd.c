@@ -14,6 +14,13 @@
 #include "alarm_model.h"
 #include "alarm_view.h"
 #include "bsp_lcd.h"
+#include "screenshot.h"
+#include "settings_view.h"
+#include "lora_diag_view.h"
+#include "sd_view.h"
+#include "key_detail_view.h"
+#include "device_config_controller.h"
+#include "lvgl.h"
 #include "esp_lcd_panel_rgb.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lvgl_port.h"
@@ -209,7 +216,136 @@ static int cmd_lcd_rgb_reinit(int argc, char **argv) {
     return err == ESP_OK ? 0 : 1;
 }
 
+extern void broker_view_scrolltest(void);
+static int cmd_scrolltest(int argc, char **argv) {
+    broker_view_scrolltest();
+    printf("scrolltest running ~24s; check the next [RENDER] line for scroll fps\n");
+    return 0;
+}
+
+static int cmd_screenshot(int argc, char **argv) {
+    int step = 1;
+    if (argc >= 2) {
+        step = atoi(argv[1]);
+        if (step < 1) step = 1;
+    }
+    int rc = screenshot_dump_console(step);
+    if (rc != 0) {
+        printf("screenshot not started (%d) - busy or out of memory\n", rc);
+        return 1;
+    }
+    printf("screenshot started (step %d); SHOT_BEGIN..SHOT_END follows in the log, "
+           "decode with scripts/decode_screenshot.py\n", step);
+    return 0;
+}
+
+/* ── Command: goto ─────────────────────────────────────────────────────────
+ * Navigate the GUI to a named page from the console, so a screenshot (or a
+ * future PC helper tool) can reach any page without a finger on the panel.
+ * Builtin pages are full-screen modals; the openers must run in LVGL context,
+ * so they are dispatched via lv_async_call (registered under the LVGL lock).
+ * The screen-enum pages reuse the same VIEW_EVENT_SCREEN_START path as the
+ * settings tiles. Device-bound pages target the cistern sensor. */
+
+#define GOTO_CISTERN_DEV_ADDR 0x05975DC9u
+
+static void goto_cb_settings(void *d)  { (void)d; settings_view_show_tile(0); }
+static void goto_cb_settings2(void *d) { (void)d; settings_view_show_tile(1); }
+static void goto_cb_lora(void *d)      { (void)d; lora_diag_view_show(); }
+static void goto_cb_alarm(void *d)     { (void)d; alarm_view_show(); }
+static void goto_cb_sd(void *d)        { (void)d; sd_view_show(); }
+static void goto_cb_thresholds(void *d){ device_config_controller_open_thresholds((uint32_t)(uintptr_t)d); }
+
+static void goto_cb_leveldetail(void *d) {
+    (void)d;
+    /* Mirrors the cistern horiz-bargraph short-click: flow rate + level, 24 h. */
+    key_detail_opts_t opts = {
+        .dev_addr = GOTO_CISTERN_DEV_ADDR,
+        .trends = {
+            { .key = "flowrate", .include_zero = true },
+            { .key = "depth",    .include_zero = false },
+        },
+        .trend_count = 2,
+        .preset_idx  = KEY_DETAIL_PRESET_24H,
+    };
+    key_detail_view_show_ex(&opts);
+}
+
+static void goto_cb_battery(void *d) {
+    (void)d;
+    key_detail_view_show(GOTO_CISTERN_DEV_ADDR, "battery_soc");
+}
+
+static void goto_async(lv_async_cb_t cb, void *arg) {
+    lvgl_port_lock(portMAX_DELAY);
+    lv_async_call(cb, arg);
+    lvgl_port_unlock();
+}
+
+static void goto_post_screen(uint8_t screen) {
+    esp_event_post_to(view_event_handle, VIEW_EVENT_BASE, VIEW_EVENT_SCREEN_START,
+                      &screen, sizeof(screen), portMAX_DELAY);
+}
+
+static int cmd_goto(int argc, char **argv) {
+    if (argc < 2) {
+        printf("usage: goto <page>\n"
+               "  pages: cistern, settings, settings2, lora, alarm, sd,\n"
+               "         thresholds, leveldetail, battery, display, broker, wifi\n"
+               "  then run 'screenshot' once the page has settled.\n");
+        return 1;
+    }
+    const char *p = argv[1];
+    if      (!strcmp(p, "settings"))    goto_async(goto_cb_settings, NULL);
+    else if (!strcmp(p, "settings2"))   goto_async(goto_cb_settings2, NULL);
+    else if (!strcmp(p, "lora"))        goto_async(goto_cb_lora, NULL);
+    else if (!strcmp(p, "alarm"))       goto_async(goto_cb_alarm, NULL);
+    else if (!strcmp(p, "sd"))          goto_async(goto_cb_sd, NULL);
+    else if (!strcmp(p, "thresholds"))  goto_async(goto_cb_thresholds, (void *)(uintptr_t)GOTO_CISTERN_DEV_ADDR);
+    else if (!strcmp(p, "leveldetail")) goto_async(goto_cb_leveldetail, NULL);
+    else if (!strcmp(p, "battery"))     goto_async(goto_cb_battery, NULL);
+    else if (!strcmp(p, "display"))     goto_post_screen(SCREEN_DISPLAY_MODAL);
+    else if (!strcmp(p, "broker"))      goto_post_screen(SCREEN_BROKER_MODAL);
+    else if (!strcmp(p, "wifi"))        goto_post_screen(SCREEN_WIFI_CONFIG);
+    else if (!strcmp(p, "cistern")) {
+        printf("'cistern' is the start page; press Back on any open page to return, "
+               "or reboot. Nothing to open.\n");
+        return 0;
+    } else {
+        printf("unknown page '%s' (try: goto)\n", p);
+        return 1;
+    }
+    printf("goto %s dispatched; wait ~0.5 s, then run 'screenshot'\n", p);
+    return 0;
+}
+
 static void register_lcd_diag(void) {
+    const esp_console_cmd_t goto_cmd = {
+        .command = "goto",
+        .help    = "Navigate the GUI to a named page (settings, lora, alarm, sd, thresholds, "
+                   "leveldetail, battery, display, broker, wifi, settings2) for screenshots/tooling",
+        .hint    = NULL,
+        .func    = &cmd_goto,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&goto_cmd));
+
+    const esp_console_cmd_t scrolltest_cmd = {
+        .command = "scrolltest",
+        .help    = "Diagnostics: open broker modal and auto-scroll ~24s to measure scroll render fps",
+        .hint    = NULL,
+        .func    = &cmd_scrolltest,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&scrolltest_cmd));
+
+    const esp_console_cmd_t screenshot_cmd = {
+        .command = "screenshot",
+        .help    = "Capture the active screen (RGB888) and stream it base64 to the console; "
+                   "optional arg = pixel step (1=full, 2=half res). Decode with scripts/decode_screenshot.py",
+        .hint    = NULL,
+        .func    = &cmd_screenshot,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&screenshot_cmd));
+
     const esp_console_cmd_t rgb_reinit_cmd = {
         .command = "lcd_rgb_reinit",
         .help    = "Diagnostics: full restart of the ESP32 RGB LCD engine (stop/reset/start), panel untouched",

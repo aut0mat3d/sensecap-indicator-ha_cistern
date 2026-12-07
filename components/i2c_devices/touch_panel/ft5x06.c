@@ -119,10 +119,20 @@ esp_err_t ft5x06_init(void)
     // Touch difference threshold
     i2c_bus_write_byte(ft5x06_handle, FT5x06_ID_G_THDIFF, 20);
 
-    // Delay to enter 'Monitor' status (s)
-    i2c_bus_write_byte(ft5x06_handle, FT5x06_ID_G_TIME_ENTER_MONITOR, 2);
+    // Keep the controller in Active scan mode; do NOT auto-switch to the slow
+    // Monitor mode. 0x00 = stay active, 0x01 = drop to Monitor when idle.
+    // The stock firmware left this at its default (auto-monitor on), so after a
+    // couple of seconds the report rate collapsed to the Monitor rate
+    // (~1000/PERIODMONITOR = 25 Hz). Against LVGL's ~100 Hz indev poll that
+    // produced ~75 % duplicate coordinate reads -> coarse ~60 px steps, the
+    // stepwise scrolling and the failed horizontal swipe-gesture detection.
+    i2c_bus_write_byte(ft5x06_handle, FT5x06_ID_G_CTRL, 0);
 
-    // Period of 'Active' status (ms)
+    // Delay to enter 'Monitor' status (s). Pushed high as a second safeguard so
+    // a long drag can never be mistaken for idle while ID_G_CTRL is honoured.
+    i2c_bus_write_byte(ft5x06_handle, FT5x06_ID_G_TIME_ENTER_MONITOR, 255);
+
+    // Period of 'Active' status (ms) -> ~83 Hz coordinate updates.
     i2c_bus_write_byte(ft5x06_handle, FT5x06_ID_G_PERIODACTIVE, 12);
 
     // Timer to enter 'idle' when in 'Monitor' (ms)
