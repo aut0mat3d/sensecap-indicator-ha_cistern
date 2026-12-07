@@ -28,6 +28,7 @@
 #include "../util/device_config_controller.h"
 #include "lora_model.h"
 #include "media_standards.h"
+#include "cJSON.h"
 #include <math.h>
 
 static const char *TAG = "cistern-view";
@@ -65,11 +66,25 @@ static time_t s_last_rx_time = 0;
 /* horiz_bargraph Y-axis scale mode (LIN/DS/FOC), cycled by long-press on the history bars.
  * Default FOC; the persisted value from the device JSON overrides it once the config arrives. */
 #define BAR_MODE_PERSIST_DELAY_MS 150000u   /* debounce: persist to SD ~2.5 min after the last change */
+/* GUI preference key in /gui/storage/prefs.json (flat dotted key, general GUI settings store) */
+#define CISTERN_BAR_MODE_PREF "cistern_view.horiz_bargraph.bar_scale_mode"
 static uint8_t  s_bar_mode = HORIZ_BARGRAPH_SCALE_FOC;
-static bool     s_bar_mode_loaded = false;  /* persisted mode applied from the streamed device config */
 static bool     s_bar_mode_dirty = false;   /* user changed the mode, SD persist pending */
 static uint32_t s_bar_mode_dirty_ms = 0;    /* lv_tick at the last change (debounce window) */
 static void cistern_update_bar_footer(void);
+static void cistern_load_bar_mode_from_sd(void);
+
+/* Read a GUI pref file from SD via the RP2040 (declared in rp2040.c) */
+extern int rp2040_read_file_from_sd(const char *path, char *out_buf, size_t max_len, uint32_t timeout_ms);
+
+/* String token for a scale mode, as stored in prefs.json */
+static const char *cistern_bar_mode_token(uint8_t mode) {
+    switch (mode) {
+        case HORIZ_BARGRAPH_SCALE_DS:  return "ds";
+        case HORIZ_BARGRAPH_SCALE_FOC: return "foc";
+        default:                       return "lin";
+    }
+}
 
 /**
  * @brief Resolve display scale (from device limits) and depth alarm levels (from device thresholds).
@@ -243,21 +258,6 @@ static bool cistern_apply_depth_config(void) {
     s_horiz_graph.max_value = max_d;
     horiz_bargraph_refresh_scale(&s_horiz_graph);   /* re-fit the active scale to the real range */
 
-    /* Apply the persisted scale mode once, when the device config first becomes available.
-     * Later calls (e.g. after a threshold edit) must not override a mode the user just picked. */
-    if (!s_bar_mode_loaded) {
-        lora_device_config_t *dev = lora_model_get_device_by_addr(CISTERN_DEV_ADDR);
-        if (dev && dev->enabled) {
-            uint8_t m = dev->display_cfg.bar_scale_mode;
-            if (m < HORIZ_BARGRAPH_SCALE_COUNT) {
-                s_bar_mode = m;
-                horiz_bargraph_set_scale_mode(&s_horiz_graph, s_bar_mode);
-                cistern_update_bar_footer();
-            }
-            s_bar_mode_loaded = true;
-        }
-    }
-
     uint8_t flags = ((sev_min == GUI_ALARM_WARNING) ? CHART_ALARM_MIN_IS_WARNING : 0) |
                     ((sev_max == GUI_ALARM_WARNING) ? CHART_ALARM_MAX_IS_WARNING : 0);
     cistern_apply_chart_alarm_levels(alm_min, alm_max, flags);
@@ -272,6 +272,15 @@ static void cistern_clock_timer_cb(lv_timer_t *timer) {
     /* 0. Late-binding sync if device config arrived via UART after view init */
     if (!s_dev_cfg_applied) {
         s_dev_cfg_applied = cistern_apply_depth_config();
+    }
+
+    /* 0a. Load the persisted bar scale mode once the SD file service is up (device config present
+     *     means the RP2040 has mounted the card and READ_FILE works). Reading earlier (at create)
+     *     times out before the card is ready. */
+    static bool s_bar_pref_loaded = false;
+    if (s_dev_cfg_applied && !s_bar_pref_loaded) {
+        s_bar_pref_loaded = true;
+        cistern_load_bar_mode_from_sd();
     }
 
     /* 0b. Late-binding main color from the device medium (/gui/media_standards.json).
@@ -308,9 +317,9 @@ static void cistern_clock_timer_cb(lv_timer_t *timer) {
     /* 1c. Persist a changed scale mode to SD once the user has stopped cycling (debounced), so a
      * burst of long-presses results in a single device-JSON write-back on the RP2040. */
     if (s_bar_mode_dirty && lv_tick_elaps(s_bar_mode_dirty_ms) > BAR_MODE_PERSIST_DELAY_MS) {
-        if (rp2040_send_set_display_mode(CISTERN_DEV_ADDR, s_bar_mode) == 0) {
+        if (rp2040_send_gui_pref(CISTERN_BAR_MODE_PREF, cistern_bar_mode_token(s_bar_mode)) == 0) {
             s_bar_mode_dirty = false;
-            ESP_LOGI(TAG, "Persisted horiz_bargraph scale mode %u to SD", s_bar_mode);
+            ESP_LOGI(TAG, "Persisted %s=%s to SD", CISTERN_BAR_MODE_PREF, cistern_bar_mode_token(s_bar_mode));
         }
     }
 
@@ -448,6 +457,26 @@ static void cistern_update_bar_footer(void) {
     snprintf(buf, sizeof(buf), "%s %d-%d cm", cistern_bar_mode_label(s_bar_mode),
              (int)(lo + 0.5f), (int)(hi + 0.5f));
     gui_footer_set_right_text(buf);
+}
+
+/* Load the persisted bar scale mode from the GUI prefs store on SD (keeps the FOC default if the
+ * file/key is absent). Read directly here: the GUI owns its settings, no device-config coupling. */
+static void cistern_load_bar_mode_from_sd(void) {
+    char buf[384];
+    int len = rp2040_read_file_from_sd("/gui/storage/prefs.json", buf, sizeof(buf), 1500);
+    if (len <= 0) return;   /* no file yet -> keep default */
+    cJSON *root = cJSON_ParseWithLength(buf, (size_t)len);
+    if (!root) return;
+    cJSON *it = cJSON_GetObjectItem(root, CISTERN_BAR_MODE_PREF);
+    if (cJSON_IsString(it) && it->valuestring) {
+        if      (strcmp(it->valuestring, "lin") == 0) s_bar_mode = HORIZ_BARGRAPH_SCALE_LIN;
+        else if (strcmp(it->valuestring, "ds")  == 0) s_bar_mode = HORIZ_BARGRAPH_SCALE_DS;
+        else if (strcmp(it->valuestring, "foc") == 0) s_bar_mode = HORIZ_BARGRAPH_SCALE_FOC;
+        horiz_bargraph_set_scale_mode(&s_horiz_graph, s_bar_mode);
+        cistern_update_bar_footer();
+        ESP_LOGI(TAG, "Loaded %s=%s from SD", CISTERN_BAR_MODE_PREF, it->valuestring);
+    }
+    cJSON_Delete(root);
 }
 
 /* Level history tapped (short click): flow rate and level trend page, last 24 h */
@@ -647,6 +676,8 @@ int cistern_view_init(void) {
     horiz_bargraph_clear_all(&s_horiz_graph);
     horiz_bargraph_set_scale_mode(&s_horiz_graph, s_bar_mode);
     cistern_update_bar_footer();
+    /* The persisted pref is loaded later (clock timer, once SD/config is ready) — reading at create
+     * is too early: the RP2040 SD file service only comes up after the device-config push. */
     s_initial_chart_loaded = false;
 
     /* Register subscriptions in chart_query_scheduler */

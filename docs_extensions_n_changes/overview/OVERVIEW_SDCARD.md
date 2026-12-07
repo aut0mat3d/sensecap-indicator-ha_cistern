@@ -29,6 +29,7 @@ Application-specific settings therefore never belong in a decoder file.
 | `gui/lang/<lang>/common.json` | ESP32 `gui_i18n_reload_from_sd` via `0x38` | GUI string overrides |
 | `gui/lang/<lang>/alarm_config.json` | ESP32 `gui_i18n` / `alarm_model` | alarm texts, HW button behavior (colors moved to `gui/theme.json`) |
 | `gui/theme.json` | ESP32 `gui_theme_load_from_sd()` (together with the language files and media); built-in defaults if missing | `alarm.{danger,warning,info}`, `alarm_state.{incoming,going,muted,retriggered,acknowledged}` as `"0xRRGGBB"`. Language independent. After loading, every medium color closer than 120 (redmean distance) to the danger or warning color is reported in the log. |
+| `gui/storage/prefs.json` | General GUI preferences store. ESP32 reads it directly (e.g. `cistern_view` at start, via `rp2040_read_file_from_sd`); RP2040 persists changes (UART `0x49`, `lorasensors_save_gui_pref_to_sd`). | **flat dotted keys**, e.g. `"cistern_view.horiz_bargraph.bar_scale_mode": "foc"` (LIN/DS/FOC). Not a device config — a GUI settings store; other keys are preserved on write. |
 | `alarm_history.bin` (root) | written by the RP2040 (`0xA9` chunks, staged as `alarm_history.tmp`, renamed after the last acknowledged chunk), streamed back with `0xAB` | binary alarm journal: `uint16 entry_size`, `uint16 count`, then `count` x `alarm_entry_t` (oldest first, max 50). Readable with an external tool. |
 
 ## Device JSON schema (`devices/*.json`)
@@ -49,8 +50,7 @@ Application-specific settings therefore never belong in a decoder file.
                        "interval_sec": 0 } },   // 0 = compute on every new packet (default); see below
   "thresholds": [ { "id", "key", "severity", "value_percent"|"value_threshold", "direction", "damping", "hysteresis[_percent]", "buzzer_mode" } ],
   "limits": { "<key>": { "val_min", "val_max", "cap_min", "cap_max" } },
-  "display_config": { "unit_system": "metric", "volume_unit": "m3",
-    "cistern_view": { "horiz_bargraph": { "bar_scale_mode": "foc" } } },
+  "display_config": { "unit_system": "metric", "volume_unit": "m3" },
   "mqtt": {                              // optional, per key; only listed keys are published (OVERVIEW_DATAFLOW.md §7)
     "<key>": { "alarm": true },          // value + alarm state ("value": false = alarm state only)
     "<key2>": true,                      // value only

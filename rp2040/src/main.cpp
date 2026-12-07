@@ -898,16 +898,28 @@ static void handle_packet(const uint8_t* buffer, size_t size)
             break;
         }
 
-        case PKT_TYPE_CMD_SET_DISPLAY_MODE: {
-            /* Payload: [1..4] dev_addr (uint32_t), [5] scale mode (0=LIN,1=DS,2=FOC). Fire-and-forget. */
-            if (size < 6) {
-                LogSerial.printf("RP2040: CMD_SET_DISPLAY_MODE payload too short (%u bytes)\r\n", (unsigned)size);
+        case PKT_TYPE_CMD_SET_GUI_PREF: {
+            /* Payload: key(null-terminated) + value(null-terminated). Persists into
+             * /gui/storage/prefs.json as a flat dotted key. Fire-and-forget. */
+            if (size < 4) {
+                LogSerial.printf("RP2040: CMD_SET_GUI_PREF payload too short (%u bytes)\r\n", (unsigned)size);
                 break;
             }
-            uint32_t dev_addr = 0;
-            memcpy(&dev_addr, &buffer[1], 4);
-            uint8_t mode = buffer[5];
-            lorasensors_save_display_mode_to_sd(sd_card_get_fs(), dev_addr, mode);
+            const char *key = (const char *)&buffer[1];
+            size_t key_max = size - 1;
+            size_t key_len = strnlen(key, key_max);
+            if (key_len == 0 || key_len >= key_max) {   /* key must be non-empty and null-terminated */
+                LogSerial.printf("RP2040: CMD_SET_GUI_PREF malformed key\r\n");
+                break;
+            }
+            const char *value = key + key_len + 1;
+            size_t val_max = size - 1 - (key_len + 1);
+            size_t val_len = strnlen(value, val_max);
+            if (val_len >= val_max && value[val_max > 0 ? val_max - 1 : 0] != '\0') {
+                LogSerial.printf("RP2040: CMD_SET_GUI_PREF value not terminated\r\n");
+                break;
+            }
+            lorasensors_save_gui_pref_to_sd(sd_card_get_fs(), key, value);
             break;
         }
 

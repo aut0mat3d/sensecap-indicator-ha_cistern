@@ -357,7 +357,7 @@ Rule: a page may take longer to fill, but neither MCU may stall. No side sends l
 | `0x46` | PUSH_MQTT_DEV | R→E | dev_addr, count, count × {key[16], flags (bit 0 value, bit 1 alarm), expire_after_sec (uint32)}; sent right after the device's `0x3F` (§7) |
 | `0x47` | CMD_SET_FCNT_DOWN | E→R | dev_addr(4) + fcnt_down(4): persist the device's downlink counter into its JSON (FAT32) |
 | `0x48` | NEIGHBOUR_OBS | E→R | src_node(2) + count(1) + count × {dev_addr(4), rssi(int8), snr(int8)} + utc(4): mesh neighbour observations, archived as a capped LittleFS snapshot (`/data/neighbours.csv`) |
-| `0x49` | CMD_SET_DISPLAY_MODE | E→R | dev_addr(4) + mode(1, 0=LIN/1=DS/2=FOC): persist the cistern_view horiz_bargraph scale mode into the device JSON (`display_config.cistern_view.horiz_bargraph.bar_scale_mode`, FAT32) |
+| `0x49` | CMD_SET_GUI_PREF | E→R | key(null-terminated) + value(null-terminated): persist a GUI preference as a flat dotted key into `/gui/storage/prefs.json` (FAT32), e.g. `cistern_view.horiz_bargraph.bar_scale_mode`=`foc`. General GUI settings store, not a device config |
 | `0xA0` | CMD_COLLECT_INTERVAL | E→R | defined, not handled |
 | `0xA1/0xA2` | CMD_BEEP_ON/OFF | E→R | legacy click |
 | `0xA3/0xA4` | CMD_SHUTDOWN / POWER_ON | E→R | sensor power |

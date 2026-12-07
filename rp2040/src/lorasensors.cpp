@@ -925,17 +925,10 @@ bool lorasensors_load_all(SdFat32 &sd) {
                         }
                     }
 
-                    dev.display_cfg.bar_scale_mode = 2; /* default FOC (user preference) */
                     JsonObject disp = doc["display_config"];
                     if (disp) {
                         strncpy(dev.display_cfg.unit_system, disp["unit_system"] | "metric", sizeof(dev.display_cfg.unit_system) - 1);
                         strncpy(dev.display_cfg.volume_unit, disp["volume_unit"] | "liters", sizeof(dev.display_cfg.volume_unit) - 1);
-                        /* View/widget settings tree: display_config.cistern_view.horiz_bargraph.bar_scale_mode */
-                        const char *sm = disp["cistern_view"]["horiz_bargraph"]["bar_scale_mode"] | "";
-                        if (strcmp(sm, "lin") == 0)      dev.display_cfg.bar_scale_mode = 0;
-                        else if (strcmp(sm, "ds") == 0)  dev.display_cfg.bar_scale_mode = 1;
-                        else if (strcmp(sm, "foc") == 0) dev.display_cfg.bar_scale_mode = 2;
-                        /* missing/unknown -> keep default FOC */
                     }
 
                     int8_t dec_idx = lorasensors_get_or_load_decoder(sd, dev.decoder);
@@ -1860,66 +1853,41 @@ bool lorasensors_save_fcnt_down_to_sd(SdFat32 &sd, uint32_t dev_addr, uint32_t f
     return true;
 }
 
-bool lorasensors_save_display_mode_to_sd(SdFat32 &sd, uint32_t dev_addr, uint8_t mode) {
-    const char *mode_str = (mode == 0) ? "lin" : (mode == 1) ? "ds" : "foc";
+bool lorasensors_save_gui_pref_to_sd(SdFat32 &sd, const char *key, const char *value) {
+    if (!key || !key[0] || !value) return false;
 
-    /* 1. Locate and parse the device JSON of this DevAddr */
-    File32 dev_dir = sd.open("/devices/");
-    if (!dev_dir || !dev_dir.isDir()) {
-        LogSerial.println("RP2040 Error: /devices/ directory missing on SD!");
+    /* GUI preferences live under /gui/storage/prefs.json as flat dotted keys, e.g.
+     * "cistern_view.horiz_bargraph.bar_scale_mode":"foc". This is a general GUI-settings store
+     * (not a device config), separate from the device JSONs which describe sensors. */
+    sd.mkdir("/gui/storage", true);   /* create path if missing (idempotent) */
+
+    /* 1. Load the existing prefs (preserve all other keys); start fresh if absent/corrupt */
+    DynamicJsonDocument doc(4096);
+    File32 rf = sd.open("/gui/storage/prefs.json", O_READ);
+    if (rf) {
+        DeserializationError err = deserializeJson(doc, rf);
+        rf.close();
+        if (err) doc.clear();
+    }
+    if (!doc.is<JsonObject>()) {
+        doc.clear();
+        doc.to<JsonObject>();
+    }
+
+    /* 2. Set the flat key (the dots are part of the key name, not a nesting path) */
+    doc[key] = value;
+
+    /* 3. Write back atomically via a temp file */
+    File32 wf = sd.open("/gui/storage/prefs.tmp", O_WRITE | O_CREAT | O_TRUNC);
+    if (!wf) {
+        LogSerial.println("RP2040 Error: cannot open /gui/storage/prefs.tmp for writing");
         return false;
     }
-
-    char target_path[128] = {0};
-    DynamicJsonDocument doc(SD_JSON_PARSE_DOC);
-    bool found_and_parsed = false;
-
-    File32 entry;
-    while (entry.openNext(&dev_dir, O_READ)) {
-        char filename[64];
-        entry.getName(filename, sizeof(filename));
-        if (!entry.isDir() && strstr(filename, ".json") != NULL) {
-            doc.clear();
-            DeserializationError err = deserializeJson(doc, entry);
-            if (!err) {
-                uint32_t file_dev_addr = parse_hex_u32(doc["dev_addr"] | "");
-                if (file_dev_addr == dev_addr) {
-                    snprintf(target_path, sizeof(target_path), "/devices/%s", filename);
-                    found_and_parsed = true;
-                    entry.close();
-                    break;
-                }
-            }
-        }
-        entry.close();
-    }
-    dev_dir.close();
-
-    if (!found_and_parsed) {
-        LogSerial.printf("RP2040 Error: No JSON config found for DevAddr 0x%08lX\r\n", (unsigned long)dev_addr);
-        return false;
-    }
-
-    /* 2. Patch the view/widget settings tree (auto-creates the nested objects) and write back */
-    doc["display_config"]["cistern_view"]["horiz_bargraph"]["bar_scale_mode"] = mode_str;
-
-    File32 file = sd.open(target_path, O_WRITE | O_CREAT | O_TRUNC);
-    if (!file) {
-        LogSerial.printf("RP2040 Error: Cannot open %s for writing\r\n", target_path);
-        return false;
-    }
-    serializeJsonPretty(doc, file);
-    file.close();
-    LogSerial.printf("RP2040: Stored bar_scale_mode='%s' for DevAddr 0x%08lX in %s\r\n",
-                     mode_str, (unsigned long)dev_addr, target_path);
-
-    /* 3. Keep the streamed device struct in sync */
-    for (size_t d = 0; d < g_device_count; d++) {
-        if (g_devices[d].dev_addr == dev_addr) {
-            g_devices[d].display_cfg.bar_scale_mode = mode;
-            break;
-        }
-    }
+    serializeJsonPretty(doc, wf);
+    wf.close();
+    sd.remove("/gui/storage/prefs.json");
+    sd.rename("/gui/storage/prefs.tmp", "/gui/storage/prefs.json");
+    LogSerial.printf("RP2040: GUI pref saved: %s=%s\r\n", key, value);
     return true;
 }
 

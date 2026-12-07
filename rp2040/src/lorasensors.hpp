@@ -91,7 +91,6 @@ typedef struct __attribute__((packed)) {
 typedef struct __attribute__((packed)) {
     char    unit_system[16]; /* "metric" or "imperial" */
     char    volume_unit[16]; /* "liters", "m3", "gallons" */
-    uint8_t bar_scale_mode;  /* cistern_view horiz_bargraph: 0=LIN, 1=DS, 2=FOC (default FOC) */
 } tank_display_config_t;     /* layout must stay identical to main/lora/lora_model.h */
 
 typedef struct __attribute__((packed)) {
@@ -303,10 +302,11 @@ bool lorasensors_save_offset_to_sd(SdFat32 &sd, uint32_t dev_addr, const char *k
 bool lorasensors_save_fcnt_down_to_sd(SdFat32 &sd, uint32_t dev_addr, uint32_t fcnt_down);
 
 /**
- * @brief Persist the cistern_view horiz_bargraph scale mode (0=LIN,1=DS,2=FOC) into a device's
- *        JSON on FAT32 at display_config.cistern_view.horiz_bargraph.bar_scale_mode.
+ * @brief Persist a GUI preference into /gui/storage/prefs.json on FAT32 (general GUI settings store,
+ *        flat dotted keys, e.g. "cistern_view.horiz_bargraph.bar_scale_mode"="foc"). Other keys are
+ *        preserved. This is a GUI store, not a device config.
  */
-bool lorasensors_save_display_mode_to_sd(SdFat32 &sd, uint32_t dev_addr, uint8_t mode);
+bool lorasensors_save_gui_pref_to_sd(SdFat32 &sd, const char *key, const char *value);
 
 /**
  * @brief Atomically patch a specific threshold rule in a device's JSON on SD card

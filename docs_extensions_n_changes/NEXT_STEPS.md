@@ -51,15 +51,16 @@ near a full tank stay visible:
 * **Long-press** on the bars cycles LIN→DS→FOC; short tap still opens the detail page
   (`LV_EVENT_SHORT_CLICKED` vs `LV_EVENT_LONG_PRESSED`). Footer right shows the mode + band, e.g.
   `Fokus 100-120 cm` (i18n EN+DE: Linear/Dynamic/Focus · Linear/Dynamisch/Fokus).
-* **Persisted** in the device JSON at `display_config.cistern_view.horiz_bargraph.bar_scale_mode`
-  (the view/widget settings tree, prepared for the later JSON-driven cistern_view). ESP32 cycles in
-  RAM and sends a debounced (~2.5 min) UART `0x49` (`rp2040_send_set_display_mode`); the RP2040 patches
-  the JSON (`lorasensors_save_display_mode_to_sd`). Default is **FOC** (JSON value + parse fallback).
-  `tank_display_config_t` gained `bar_scale_mode` on both MCUs (kept layout-identical).
+* **Persisted** in **`/gui/storage/prefs.json`** (general GUI settings store, flat dotted key
+  `cistern_view.horiz_bargraph.bar_scale_mode`=`foc`). ESP32 cycles in RAM, reads prefs.json
+  at start (`rp2040_read_file_from_sd` + cJSON) and sends a debounced (~2.5 min) UART `0x49`
+  (`rp2040_send_gui_pref`); RP2040 writes the file (`lorasensors_save_gui_pref_to_sd`). Default **FOC**.
 
-Open: verify end-to-end persistence on the device (change mode, wait ~2.5 min for the RP2040
-`Stored bar_scale_mode=…` log, reboot, mode sticks). Next: Phase 2 (brightness day-curve), Phase 3
-(generic lux-source auto-brightness). See the plan file.
+> Correction: rc2/rc3 first wrote this into the *device* JSON (`display_config.cistern_view…`).
+> That was the wrong place (devices/ = sensor configs) and it never actually persisted on the card.
+> Moved to `/gui/storage/prefs.json`; `bar_scale_mode` removed from `tank_display_config_t`.
+
+Next: Phase 3 (generic lux-source auto-brightness). See the plan file.
 
 ---
 

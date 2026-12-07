@@ -1350,25 +1350,33 @@ int rp2040_send_set_fcnt_down(uint32_t dev_addr, uint32_t fcnt_down) {
     return 0;
 }
 
-int rp2040_send_set_display_mode(uint32_t dev_addr, uint8_t mode) {
-    /* Fire-and-forget: the RP2040 persists the horiz_bargraph scale mode into the device JSON on
-     * FAT32 so it survives a reboot. Payload: [0x49][dev_addr 4][mode 1] */
-    uint8_t payload[6];
-    payload[0] = PKT_TYPE_CMD_SET_DISPLAY_MODE;
-    memcpy(&payload[1], &dev_addr, 4);
-    payload[5] = mode;
+int rp2040_send_gui_pref(const char *key, const char *value) {
+    /* Fire-and-forget: the RP2040 persists this GUI preference into /gui/storage/prefs.json on FAT32
+     * so it survives a reboot. Payload: [0x49][key\0][value\0] (flat dotted key). */
+    if (!key || !value) return -1;
+    size_t kl = strlen(key);
+    size_t vl = strlen(value);
+    size_t payload_len = 1 + kl + 1 + vl + 1;
+    if (payload_len > 96) {
+        ESP_LOGE(TAG, "CMD_SET_GUI_PREF payload too long (%u)", (unsigned)payload_len);
+        return -1;
+    }
+    uint8_t payload[96];
+    payload[0] = PKT_TYPE_CMD_SET_GUI_PREF;
+    memcpy(&payload[1], key, kl + 1);                 /* copy incl. null terminator */
+    memcpy(&payload[1 + kl + 1], value, vl + 1);      /* copy incl. null terminator */
 
-    uint8_t cobs_buf[16];
-    cobs_encode_result ret = cobs_encode(cobs_buf, sizeof(cobs_buf), payload, sizeof(payload));
+    uint8_t cobs_buf[128];
+    cobs_encode_result ret = cobs_encode(cobs_buf, sizeof(cobs_buf), payload, payload_len);
     if (ret.status != COBS_ENCODE_OK) {
-        ESP_LOGE(TAG, "COBS encode failed for CMD_SET_DISPLAY_MODE");
+        ESP_LOGE(TAG, "COBS encode failed for CMD_SET_GUI_PREF");
         return -1;
     }
     cobs_buf[ret.out_len] = 0x00;
 
     int written = _uart_write_safe(ESP32_COMM_PORT_NUM, cobs_buf, ret.out_len + 1);
     if (written <= 0) {
-        ESP_LOGE(TAG, "UART write failed for CMD_SET_DISPLAY_MODE");
+        ESP_LOGE(TAG, "UART write failed for CMD_SET_GUI_PREF");
         return -1;
     }
     return 0;
