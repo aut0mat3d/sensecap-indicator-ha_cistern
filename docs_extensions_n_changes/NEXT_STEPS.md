@@ -3,13 +3,34 @@
 Living document: status, running verifications, next feature and backlog. Update it at the end of a
 session; remove items once they are committed and verified.
 
-Last update: 2026-12-07. **rc3** (section 0c): display brightness day-curve + learning + night-off
+Last update: 2026-12-07. **rc5** (section 0e): MQTT broker settings GUI (broker modal editing
+`/config/mqtt.json`, write-back via UART 0x4A, LAN broker search via mDNS incl. HA-host fallback).
+**rc4**: bar_scale_mode persistence moved to `/gui/storage/prefs.json` + load-timing fix.
+**rc3** (section 0c): display brightness day-curve + learning + night-off
 window + perceptual gamma + finer slider, and a project-font fix (umlauts + LVGL symbols). **rc2**
 (section 0b): horiz_bargraph scale modes (LIN/DS/FOC) with long-press
 cycling, footer readout, SD-persisted default (FOC). **rc1** (section 0): chart-query blocking + two
 boot-log-noise fixes, flashed and baked on the listener. **Beta 2** (commit "feat: beta 2 ..."): the fixes of section 1 are verified, the
 detail page of section 3 is verified on the test unit, `interval_sec` (3.4) still needs its field test. The outdated upstream
 `TASKS.md` and the archived `docs_extensions_n_changes/old/` were removed (git history keeps them).
+
+---
+
+## 0e. MQTT broker settings GUI of 2026-12-07 — tag `rc5`
+
+`main/mqtt/broker_view.c` (new) handles `SCREEN_BROKER_MODAL` (the Settings→Broker tile was a dead
+placeholder). Scrollable modal (fixed header, project font, shared TEXT/NUMBER keyboard) editing every
+`mqtt.json` field (scheme/host/port split, password masked). Opens pre-filled from `/config/mqtt.json`
+(`rp2040_read_file_from_sd` + cJSON); on Back builds mqtt.json → UART `0x4A` (`rp2040_send_mqtt_cfg`,
+acked `0x4B`) → RP2040 writes `/config/mqtt.json` atomically → `mqtt_bridge_on_rp2040_cfg_reload()`.
+LAN broker search via `espressif/mdns` (`_mqtt._tcp`) + HA-host fallback (`_home-assistant._tcp` → host
+with default 1883, labelled "HA:"). i18n `broker.*` EN+DE. Verified: save path (status=1, mqtt.json
+written), mDNS query runs (0 found here — no broker advertises `_mqtt._tcp`; HA does advertise itself).
+
+Open: **touch/scroll responsiveness** is poor (user report rc5): the broker page scrolls sluggishly/
+stepwise, and the settings tileview swipe to page 2 needs a full-width swipe and often misses. Appears
+system-wide (not only the new modal) — investigate LVGL lock-hold / input read rate / background load
+(see `[RENDER]` stats: earlier lock hold max 38 ms, render max 62 ms).
 
 ---
 

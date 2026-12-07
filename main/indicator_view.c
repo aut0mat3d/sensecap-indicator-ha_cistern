@@ -16,6 +16,7 @@
 #endif
 
 extern int indicator_display_view_init(void);
+extern int broker_view_init(void);
 
 int indicator_view_init(void) {
 	nav_init();
@@ -31,6 +32,9 @@ int indicator_view_init(void) {
 #ifdef INDICATOR_DISPLAY_H
 	indicator_display_view_init();
 #endif
+
+	/* MQTT broker settings modal (handles SCREEN_BROKER_MODAL) */
+	broker_view_init();
 
 #ifdef SENSOR_H
 	//view_sensor_init();

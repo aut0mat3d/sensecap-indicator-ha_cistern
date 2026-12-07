@@ -358,6 +358,8 @@ Rule: a page may take longer to fill, but neither MCU may stall. No side sends l
 | `0x47` | CMD_SET_FCNT_DOWN | E→R | dev_addr(4) + fcnt_down(4): persist the device's downlink counter into its JSON (FAT32) |
 | `0x48` | NEIGHBOUR_OBS | E→R | src_node(2) + count(1) + count × {dev_addr(4), rssi(int8), snr(int8)} + utc(4): mesh neighbour observations, archived as a capped LittleFS snapshot (`/data/neighbours.csv`) |
 | `0x49` | CMD_SET_GUI_PREF | E→R | key(null-terminated) + value(null-terminated): persist a GUI preference as a flat dotted key into `/gui/storage/prefs.json` (FAT32), e.g. `cistern_view.horiz_bargraph.bar_scale_mode`=`foc`. General GUI settings store, not a device config |
+| `0x4A` | CMD_SET_MQTT_CFG | E→R | mqtt.json content (null-terminated string): write `/config/mqtt.json` atomically (tmp+rename). Sent by the broker settings modal |
+| `0x4B` | RES_SET_MQTT_CFG | R→E | status (uint8_t: 1=OK, 0=ERR); the ESP32 reloads the bridge on OK |
 | `0xA0` | CMD_COLLECT_INTERVAL | E→R | defined, not handled |
 | `0xA1/0xA2` | CMD_BEEP_ON/OFF | E→R | legacy click |
 | `0xA3/0xA4` | CMD_SHUTDOWN / POWER_ON | E→R | sensor power |
@@ -372,7 +374,7 @@ Rule: a page may take longer to fill, but neither MCU may stall. No side sends l
 | `0xBB` | LORA_TELEMETRY | R→E | DevAddr, FCnt, type, context, key, unit, value |
 | `0xBC` | LOCAL_TELEMETRY | R→E | onboard/Grove sensors |
 
-Next free ID: `0x4A` (e.g. a planned CLEAR_CHANNEL_HISTORY per NTTW roadmap).
+Next free ID: `0x4C` (e.g. a planned CLEAR_CHANNEL_HISTORY per NTTW roadmap).
 
 ## 7. MQTT / Home Assistant
 

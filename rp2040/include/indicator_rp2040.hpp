@@ -78,6 +78,8 @@ enum pkt_type {
     PKT_TYPE_CMD_SET_FCNT_DOWN    = 0x47,  /* ESP32 -> RP2040: dev_addr(4) + fcnt_down(4): persist downlink counter into the device JSON (FAT32) */
     PKT_TYPE_NEIGHBOUR_OBS        = 0x48,  /* ESP32 -> RP2040: src_node(2) + count(1) + count×{dev_addr(4),rssi(int8),snr(int8)} + utc(4): mesh neighbour observations to archive (LittleFS) */
     PKT_TYPE_CMD_SET_GUI_PREF     = 0x49,  /* ESP32 -> RP2040: key\0 + value\0: persist a GUI pref (flat dotted key) into /gui/storage/prefs.json (FAT32) */
+    PKT_TYPE_CMD_SET_MQTT_CFG     = 0x4A,  /* ESP32 -> RP2040: mqtt.json content (string): write /config/mqtt.json (FAT32) */
+    PKT_TYPE_RES_SET_MQTT_CFG     = 0x4B,  /* RP2040 -> ESP32: status (uint8_t: 1=OK, 0=ERR) */
     
 
     /* ── 0xA0..0xAF: Power, Hardware & Buzzer Control ─────────────────── */

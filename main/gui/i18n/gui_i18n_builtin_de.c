@@ -56,6 +56,26 @@ const i18n_entry_t g_i18n_builtin_de[] = {
     {"gui.display.evening",    "Abend"},
     {"gui.display.night",      "Nacht"},
 
+    /* MQTT-Broker-Einstellungsseite */
+    {"broker.title",       "MQTT Broker"},
+    {"broker.enabled",     "Aktiv"},
+    {"broker.tls",         "TLS (mqtts)"},
+    {"broker.host",        "Host"},
+    {"broker.port",        "Port"},
+    {"broker.search",      "LAN durchsuchen"},
+    {"broker.user",        "Benutzer"},
+    {"broker.pass",        "Passwort"},
+    {"broker.client_id",   "Client-ID"},
+    {"broker.node_name",   "Node-Name"},
+    {"broker.base_topic",  "Basis-Topic"},
+    {"broker.discovery",   "HA-Discovery"},
+    {"broker.disc_prefix", "Discovery-Präfix"},
+    {"broker.retain",      "Zustände behalten"},
+    {"broker.local_iv",    "Intervall lokal (s)"},
+    {"broker.keepalive",   "Keepalive (s)"},
+    {"broker.ca_file",     "CA-Datei"},
+    {"broker.no_results",  "Keine Broker gefunden"},
+
     /* Generic Telemetry Keys */
     {"telemetry.level",     "Füllstand:"},
     {"telemetry.rate",      "Änderungsrate:"},

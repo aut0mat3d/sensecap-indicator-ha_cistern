@@ -923,6 +923,37 @@ static void handle_packet(const uint8_t* buffer, size_t size)
             break;
         }
 
+        case PKT_TYPE_CMD_SET_MQTT_CFG: {
+            /* Payload: /config/mqtt.json content as a null-terminated string. Write it atomically
+             * (tmp + rename) and ack with status. The ESP32 reloads the bridge after the ack. */
+            bool ok = false;
+            if (size > 2) {
+                const char *json = (const char *)&buffer[1];
+                size_t jlen = strnlen(json, size - 1);
+                if (jlen >= 2 && jlen < (size_t)(size - 1)) {   /* non-empty and null-terminated */
+                    SdFat32 &sd = sd_card_get_fs();
+                    sd.mkdir("/config", true);
+                    File32 f = sd.open("/config/mqtt.tmp", O_WRITE | O_CREAT | O_TRUNC);
+                    if (f) {
+                        f.write((const uint8_t *)json, jlen);
+                        f.close();
+                        sd.remove("/config/mqtt.json");
+                        ok = sd.rename("/config/mqtt.tmp", "/config/mqtt.json");
+                        LogSerial.printf("RP2040: mqtt cfg saved (%u bytes) %s\r\n",
+                                         (unsigned)jlen, ok ? "ok" : "ERR");
+                    } else {
+                        LogSerial.println("RP2040 Error: cannot open /config/mqtt.tmp for writing");
+                    }
+                } else {
+                    LogSerial.printf("RP2040: CMD_SET_MQTT_CFG malformed (len %u)\r\n", (unsigned)size);
+                }
+            }
+            uint8_t res_buf[2] = { static_cast<uint8_t>(PKT_TYPE_RES_SET_MQTT_CFG),
+                                   static_cast<uint8_t>(ok ? 1 : 0) };
+            uart_link_send(res_buf, sizeof(res_buf));
+            break;
+        }
+
         case PKT_TYPE_NEIGHBOUR_OBS: {
             /* Payload: [1..2] src_node, [3] count, then count×{dev_addr(4),rssi(i8),snr(i8)}, [..4] utc.
              * Cheap: fold into the RAM table only; the snapshot is persisted later from loop1. */

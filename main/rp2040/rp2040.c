@@ -65,6 +65,8 @@ static bool s_thresh_req_success = false;
 
 static SemaphoreHandle_t s_offset_req_sem = NULL;
 static bool s_offset_req_success = false;
+static SemaphoreHandle_t s_mqtt_cfg_req_sem = NULL;
+static bool s_mqtt_cfg_req_success = false;
 
 /* UART driver event queue: used to detect RX overflows (FIFO / ring buffer full) */
 #define RP2040_UART_EVT_QUEUE_LEN        16
@@ -676,6 +678,17 @@ static bool _packet_handle(uint8_t* p_data, size_t len) {
                 ESP_LOGI(TAG, "UART Rx: RES_SET_OFFSET status=%d", s_offset_req_success ? 1 : 0);
                 if (s_offset_req_sem) {
                     xSemaphoreGive(s_offset_req_sem);
+                }
+                return true;
+            }
+            break;
+        }
+        case PKT_TYPE_RES_SET_MQTT_CFG: {
+            if (len >= 2) {
+                s_mqtt_cfg_req_success = (p_data[1] != 0);
+                ESP_LOGI(TAG, "UART Rx: RES_SET_MQTT_CFG status=%d", s_mqtt_cfg_req_success ? 1 : 0);
+                if (s_mqtt_cfg_req_sem) {
+                    xSemaphoreGive(s_mqtt_cfg_req_sem);
                 }
                 return true;
             }
@@ -1377,6 +1390,51 @@ int rp2040_send_gui_pref(const char *key, const char *value) {
     int written = _uart_write_safe(ESP32_COMM_PORT_NUM, cobs_buf, ret.out_len + 1);
     if (written <= 0) {
         ESP_LOGE(TAG, "UART write failed for CMD_SET_GUI_PREF");
+        return -1;
+    }
+    return 0;
+}
+
+int rp2040_send_mqtt_cfg(const char *json, uint32_t timeout_ms) {
+    /* Send the full /config/mqtt.json content to the RP2040, which writes it to SD and acks (0x4B).
+     * Payload: [0x4A][json\0]. mqtt.json is a few hundred bytes -> one packet. */
+    if (!json) return -1;
+    size_t jl = strlen(json);
+    size_t payload_len = 1 + jl + 1;
+    if (payload_len > 700) {
+        ESP_LOGE(TAG, "CMD_SET_MQTT_CFG payload too long (%u)", (unsigned)payload_len);
+        return -1;
+    }
+    static uint8_t payload[704];
+    payload[0] = PKT_TYPE_CMD_SET_MQTT_CFG;
+    memcpy(&payload[1], json, jl + 1);   /* incl. null terminator */
+
+    static uint8_t cobs_buf[768];
+    cobs_encode_result ret = cobs_encode(cobs_buf, sizeof(cobs_buf), payload, payload_len);
+    if (ret.status != COBS_ENCODE_OK) {
+        ESP_LOGE(TAG, "COBS encode failed for CMD_SET_MQTT_CFG");
+        return -1;
+    }
+    cobs_buf[ret.out_len] = 0x00;
+
+    if (!s_mqtt_cfg_req_sem && timeout_ms > 0) {
+        s_mqtt_cfg_req_sem = xSemaphoreCreateBinary();
+    } else if (s_mqtt_cfg_req_sem) {
+        xSemaphoreTake(s_mqtt_cfg_req_sem, 0);   /* drain any stale give */
+    }
+    s_mqtt_cfg_req_success = false;
+
+    int written = _uart_write_safe(ESP32_COMM_PORT_NUM, cobs_buf, ret.out_len + 1);
+    if (written <= 0) {
+        ESP_LOGE(TAG, "UART write failed for CMD_SET_MQTT_CFG");
+        return -1;
+    }
+
+    if (timeout_ms > 0 && s_mqtt_cfg_req_sem) {
+        if (xSemaphoreTake(s_mqtt_cfg_req_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
+            return s_mqtt_cfg_req_success ? 0 : -1;
+        }
+        ESP_LOGW(TAG, "Timeout waiting for RES_SET_MQTT_CFG from RP2040");
         return -1;
     }
     return 0;
