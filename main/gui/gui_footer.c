@@ -10,7 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 
-LV_FONT_DECLARE(lv_font_montserrat_20);
+LV_FONT_DECLARE(ui_font_font0);
 
 #define FOOTER_BG_COLOR     lv_color_hex(0x000000) /* Pure black seamless bezel */
 #define FOOTER_DEFAULT_TEXT lv_color_hex(0x7F8C8D) /* Subtle muted grey */
@@ -47,14 +47,14 @@ void gui_footer_init(lv_obj_t *parent) {
     /* 2. Left Label (IP / Network status) */
     s_lbl_left = lv_label_create(s_footer_cont);
     lv_label_set_text(s_lbl_left, "");
-    lv_obj_set_style_text_font(s_lbl_left, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_left, &ui_font_font0, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_lbl_left, FOOTER_DEFAULT_TEXT, LV_PART_MAIN);
     lv_obj_align(s_lbl_left, LV_ALIGN_LEFT_MID, 0, 0);
 
     /* 3. Right Label (Last update / Telemetry heartbeat) */
     s_lbl_right = lv_label_create(s_footer_cont);
     lv_label_set_text(s_lbl_right, "");
-    lv_obj_set_style_text_font(s_lbl_right, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_lbl_right, &ui_font_font0, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_lbl_right, FOOTER_DEFAULT_TEXT, LV_PART_MAIN);
     lv_obj_align(s_lbl_right, LV_ALIGN_RIGHT_MID, 0, 0);
 

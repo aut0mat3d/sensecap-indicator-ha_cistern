@@ -17,6 +17,7 @@ LV_IMAGE_DECLARE(ui_img_ic_hum_png);
 LV_IMAGE_DECLARE(ui_img_ic_tvoc_png);
 LV_IMAGE_DECLARE(ui_img_ic_co2_png);
 LV_FONT_DECLARE(ui_font_font0);
+LV_FONT_DECLARE(ui_font_font2);
 
 static const char* TAG = "sensor_view";
 
@@ -105,13 +106,13 @@ static void sensor_view_create_card(lv_obj_t* tile, SensorCardSpec* spec) {
     lv_obj_set_style_text_color(data, accent, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_opa(data, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_align(data, LV_TEXT_ALIGN_RIGHT, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_text_font(data, &lv_font_montserrat_26, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(data, &ui_font_font2, LV_PART_MAIN | LV_STATE_DEFAULT);
 
     lv_obj_t* unit = lv_label_create(card);
     lv_label_set_text(unit, spec->unit);
     lv_obj_set_style_text_color(unit, accent, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_opa(unit, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_text_font(unit, &lv_font_montserrat_24, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(unit, &ui_font_font2, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_align(unit, LV_ALIGN_BOTTOM_RIGHT, -18, -53);
 
     lv_obj_t* name = lv_label_create(card);
@@ -120,7 +121,7 @@ static void sensor_view_create_card(lv_obj_t* tile, SensorCardSpec* spec) {
     lv_obj_set_y(name, -5);
     lv_obj_set_style_text_color(name, lv_color_hex(0x9E9E9E), LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_opa(name, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_text_font(name, &lv_font_montserrat_18, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(name, &ui_font_font0, LV_PART_MAIN | LV_STATE_DEFAULT);
 
     spec->labels[0] = data;
     sensorPanel[spec->type].ui_lbl_size = 1;

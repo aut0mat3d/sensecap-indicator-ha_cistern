@@ -586,7 +586,7 @@ static void request_preset(trend_graph_t *g) {
 
 static lv_obj_t *create_small_label(lv_obj_t *parent) {
     lv_obj_t *lbl = lv_label_create(parent);
-    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_font(lbl, &ui_font_font0, LV_PART_MAIN);
     lv_obj_set_style_text_color(lbl, TG_TEXT_COLOR, LV_PART_MAIN);
     return lbl;
 }

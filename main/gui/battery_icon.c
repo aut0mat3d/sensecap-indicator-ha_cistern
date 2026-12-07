@@ -14,6 +14,8 @@
 #include <string.h>
 #include <time.h>
 
+LV_FONT_DECLARE(ui_font_font0);
+
 static const char *TAG = "battery_icon";
 
 #define BATTERY_TIMER_PERIOD_MS       10000  /* stale check + archive request retry */
@@ -235,7 +237,7 @@ int battery_icon_init(battery_icon_t *icon) {
 
     icon->lbl_unknown = lv_label_create(icon->body);
     lv_label_set_text(icon->lbl_unknown, "?");
-    lv_obj_set_style_text_font(icon->lbl_unknown, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_font(icon->lbl_unknown, &ui_font_font0, LV_PART_MAIN);
     lv_obj_set_style_text_color(icon->lbl_unknown, lv_color_hex(0x9E9E9E), LV_PART_MAIN);
     lv_obj_center(icon->lbl_unknown);
     lv_obj_remove_flag(icon->lbl_unknown, LV_OBJ_FLAG_CLICKABLE);

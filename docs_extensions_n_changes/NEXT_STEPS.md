@@ -3,11 +3,41 @@
 Living document: status, running verifications, next feature and backlog. Update it at the end of a
 session; remove items once they are committed and verified.
 
-Last update: 2026-12-07. **rc2** (section 0b): horiz_bargraph scale modes (LIN/DS/FOC) with long-press
+Last update: 2026-12-07. **rc3** (section 0c): display brightness day-curve + learning + night-off
+window + perceptual gamma + finer slider, and a project-font fix (umlauts + LVGL symbols). **rc2**
+(section 0b): horiz_bargraph scale modes (LIN/DS/FOC) with long-press
 cycling, footer readout, SD-persisted default (FOC). **rc1** (section 0): chart-query blocking + two
 boot-log-noise fixes, flashed and baked on the listener. **Beta 2** (commit "feat: beta 2 ..."): the fixes of section 1 are verified, the
 detail page of section 3 is verified on the test unit, `interval_sec` (3.4) still needs its field test. The outdated upstream
 `TASKS.md` and the archived `docs_extensions_n_changes/old/` were removed (git history keeps them).
+
+---
+
+## 0c. Display brightness + font fix of 2026-12-07 — tag `rc3` (Phase 2 of the display-settings tree)
+
+Brightness control (ESP32, NVS blob `bl_ctrl`, versioned, independent of the legacy `display` blob;
+`main/display/display_model.c`, `display_view.c`, `view_data_types.h`):
+* **Perceptual gamma** backlight curve (`_bl_pm_to_duty`, γ=2.2 + min-duty floor); the slider is per-mille
+  (0.1% steps) for fine control. % is stored/learned as whole percent.
+* **Day curve** (`BL_MODE_SCHEDULE`): 4 anchors Morning/Noon/Evening/Night (time + %, Night optional),
+  linear interpolation with midnight wrap, evaluated every 30 s at valid time; the day-off `Night`
+  anchor only dims. Default curve 06:00/60, 12:00/95, 19:00/55, 23:00/12. Mode default MANUAL.
+* **Learning:** in Auto, moving the brightness slider adjusts the nearer surrounding anchor so the curve
+  passes through the chosen % now (persisted, debounced to the 30 s tick). The slider reflects the live
+  curve value when the page opens.
+* **Night-off window** (independent of the inactivity sleep): display off in a from/to window; a button
+  click wakes it and keeps it on until the next window start. Fields reused the former `_reserved[5]`.
+* UI: scrollable Display page (fixed header so Back is always reachable), anchor-row editor + roller
+  time-picker + night-off controls, Auto switch. Event `VIEW_EVENT_BL_CTRL_APPLY`.
+
+Font fix (see [[gui-fonts]]): `ui_font_font0` (20 px, project min) and `ui_font_font2` (30 px)
+regenerated with `lv_font_conv` to merge LibraSans (Latin-1 + umlauts + €) **and** the LVGL FontAwesome
+symbol set, so one project font renders text, umlauts and icons. Montserrat removed from the Display
+page + footer, header, sd_view, sensor_view, settings_view, battery_icon, trend_graph (mapping ≤20→font0,
+≥24→font2). Convention documented in OVERVIEW_ESP32 "Fonts".
+
+Open: 3-device real-life P2P test (user flashes 2 more units at this state) — watch retransmit behaviour,
+competing effects, P2P reception. Next feature: Phase 3 (generic lux-sensor auto-brightness).
 
 ---
 

@@ -15,8 +15,8 @@
 
 /* Declare fonts */
 LV_FONT_DECLARE(ui_font_font0);          /* For Page Title */
-LV_FONT_DECLARE(lv_font_montserrat_20);   /* For smaller button symbols/text */
-LV_FONT_DECLARE(lv_font_montserrat_24);   /* For prominent header icons (Gear, Warning) */
+LV_FONT_DECLARE(ui_font_font0);   /* For smaller button symbols/text */
+LV_FONT_DECLARE(ui_font_font2);   /* For prominent header icons (Gear, Warning) */
 
 /* Declare image assets from main/assets/ */
 LV_IMAGE_DECLARE(ui_img_wifi_3_png);
@@ -337,7 +337,7 @@ void gui_header_init(lv_obj_t *parent) {
         s_slots[i].lbl = lv_label_create(s_slots[i].btn);
         lv_label_set_text(s_slots[i].lbl, "");
         /* Montserrat 24 contains all LVGL FontAwesome symbols natively */
-        lv_obj_set_style_text_font(s_slots[i].lbl, &lv_font_montserrat_24, LV_PART_MAIN);
+        lv_obj_set_style_text_font(s_slots[i].lbl, &ui_font_font2, LV_PART_MAIN);
         lv_obj_center(s_slots[i].lbl);
         lv_obj_add_flag(s_slots[i].lbl, LV_OBJ_FLAG_HIDDEN);
 

@@ -22,9 +22,9 @@
 #endif
 
 LV_FONT_DECLARE(ui_font_font0);
-LV_FONT_DECLARE(lv_font_montserrat_20);
-LV_FONT_DECLARE(lv_font_montserrat_24);
-LV_FONT_DECLARE(lv_font_montserrat_28);
+LV_FONT_DECLARE(ui_font_font0);
+LV_FONT_DECLARE(ui_font_font2);
+LV_FONT_DECLARE(ui_font_font2);
 
 LV_IMAGE_DECLARE(ui_img_wifi_3_png);
 LV_IMAGE_DECLARE(ui_img_wifi_2_png);
@@ -207,7 +207,7 @@ static void settings_create_card(lv_obj_t *parent, int32_t x, int32_t y, lv_colo
 
     lv_obj_t *icon_label = lv_label_create(card);
     lv_label_set_text(icon_label, icon);
-    lv_obj_set_style_text_font(icon_label, &lv_font_montserrat_28, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(icon_label, &ui_font_font2, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_color(icon_label, lv_color_white(), LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_align(icon_label, LV_ALIGN_CENTER);
     lv_obj_set_y(icon_label, -26);

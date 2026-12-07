@@ -38,6 +38,24 @@ const i18n_entry_t g_i18n_builtin_en[] = {
     {"gui.bar_mode.ds",     "Dynamic"},
     {"gui.bar_mode.foc",    "Focus"},
 
+    /* Display settings page */
+    {"gui.display.title",      "Display"},
+    {"gui.display.brightness", "Brightness"},
+    {"gui.display.sleep",      "Sleep Mode"},
+    {"gui.display.after",      "After"},
+    {"gui.display.min",        "min"},
+    {"gui.display.auto",       "Auto"},
+    {"gui.display.curve",      "Daily curve (Auto)"},
+    {"gui.display.night_hint", "Night switch: dim at night (optional)"},
+    {"gui.display.night_off",  "Night off (display off in window)"},
+    {"gui.display.from",       "from"},
+    {"gui.display.to",         "to"},
+    {"gui.display.time",       "Time"},
+    {"gui.display.morning",    "Morning"},
+    {"gui.display.noon",       "Noon"},
+    {"gui.display.evening",    "Evening"},
+    {"gui.display.night",      "Night"},
+
     /* Generic Telemetry Keys */
     {"telemetry.level",     "Level:"},
     {"telemetry.rate",      "Rate of Change:"},

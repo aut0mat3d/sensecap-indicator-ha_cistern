@@ -61,6 +61,43 @@ struct view_data_display {
     int  sleep_mode_time_min;
 };
 
+/* ── Brightness control (day curve now; lux sensor reserved for Phase 3) ────────
+ * Stored as its own versioned NVS blob ("bl_ctrl"), independent of view_data_display,
+ * so the day-curve/sensor settings never disturb the legacy brightness blob.
+ * mode == MANUAL keeps the classic behavior (the brightness slider rules). */
+
+#define BL_CTRL_VERSION    1
+#define BL_ANCHOR_COUNT    4     /* Morning, Noon, Evening, Night */
+
+enum {
+    BL_MODE_MANUAL   = 0,        /* Brightness follows the manual slider only */
+    BL_MODE_SCHEDULE = 1,        /* Brightness follows the time-of-day curve */
+    BL_MODE_SENSOR   = 2,        /* Brightness follows a lux datapoint (Phase 3) */
+};
+
+struct view_data_bl_anchor {
+    bool     enabled;
+    uint16_t min_of_day;         /* 0..1439 (local time) */
+    uint8_t  pct;                /* 1..100 target brightness at this time */
+};
+
+struct view_data_bl_ctrl {
+    uint8_t version;             /* BL_CTRL_VERSION */
+    uint8_t mode;                /* BL_MODE_* */
+    struct view_data_bl_anchor anchor[BL_ANCHOR_COUNT];  /* day curve (interpolated) */
+    /* Phase 3 lux-sensor fields (reserved; written/used later) */
+    uint16_t lux_min;
+    uint16_t lux_max;
+    uint8_t  sensor_bright_min;
+    uint8_t  sensor_bright_max;
+    uint8_t  stale_hours;
+    /* Night display-off window (independent of the inactivity sleep; a button click wakes and keeps
+     * the display on until the next window start). Fits the former _reserved[5] -> no version bump. */
+    bool     night_off_enabled;
+    uint16_t night_off_from;     /* local minute of day the display switches off */
+    uint16_t night_off_to;       /* local minute of day normal operation resumes */
+};
+
 /* ── Time ─────────────────────────────────────────────────────────────────── */
 
 struct view_data_time_cfg {
@@ -262,6 +299,10 @@ enum {
 
     /* C: display/display_model.c  Payload: struct view_data_display */
     VIEW_EVENT_DISPLAY_CFG_APPLY,
+
+    /* P: display/display_view.c  C: display/display_model.c  Payload: struct view_data_bl_ctrl
+     * Brightness control (day curve / lux sensor mode). */
+    VIEW_EVENT_BL_CTRL_APPLY,
 
     /* P: btn/btn.c  C: wifi/wifi_model.c, rp2040/rp2040.c  Payload: NULL */
     VIEW_EVENT_SHUTDOWN,

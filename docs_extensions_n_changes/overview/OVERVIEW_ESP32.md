@@ -54,6 +54,12 @@ Note: `VIEW_EVENT_LORA_TELEMETRY` is a `#define` (0x7F) outside the enum in `vie
 * **Stays builtin:** settings, Wi-Fi, LoRa diagnostics, SD management, alarm list, display settings.
 * Builtin GUI languages: EN and DE. More languages are loaded from SD (`/gui/lang/<lang>/`).
 
+## Fonts
+
+* Project fonts: **`ui_font_font0` = 20 px** (body / default, and the **project-wide minimum size** — the smallest font in the cistern keyvalue list) and **`ui_font_font2` = 30 px** (headline). Both LibraSans-Bold with glyph range `0x20-0x17F,0x20AC` (Latin-1 + Latin Extended-A + €), so they render German umlauts.
+* Use these for all user-visible text, never `lv_font_montserrat_*` (no umlauts, off-style). Set the font once on a modal/page root (`lv_obj_set_style_text_font(root, &ui_font_font0, …)`); LVGL inherits it to child labels. Reference pattern: `display/display_view.c`, `alarm/alarm_view.c`.
+* Backlog: several legacy views still use Montserrat (`sdcard/sd_view.c`, `sensor/sensor_view.c`, `settings/settings_view.c`, `gui/gui_header.c`, `gui/gui_footer.c`, `gui/battery_icon.c`, `gui/trend_graph.c`) — convert when touched.
+
 ## Two i18n engines (worth consolidating later)
 
 * `gui/i18n/gui_i18n.c` – key lookup with builtin EN/DE + SD override (used by newer widgets).

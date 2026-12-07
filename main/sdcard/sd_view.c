@@ -10,9 +10,9 @@
 #include "view_data.h"
 #include "rp2040.h"
 
-LV_FONT_DECLARE(lv_font_montserrat_20);
-LV_FONT_DECLARE(lv_font_montserrat_24);
-LV_FONT_DECLARE(lv_font_montserrat_28);
+LV_FONT_DECLARE(ui_font_font0);
+LV_FONT_DECLARE(ui_font_font2);
+LV_FONT_DECLARE(ui_font_font2);
 
 static const char *TAG = "sd-view";
 static void sd_show_confirm_dialog(uint8_t format_type);
@@ -71,14 +71,14 @@ static void sd_update_gui_ext_guard(const struct sd_card_info *info) {
 
             lv_obj_t *title = lv_label_create(card);
             lv_label_set_text(title, "GUI Load Error!");
-            lv_obj_set_style_text_font(title, &lv_font_montserrat_24, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_text_font(title, &ui_font_font2, LV_PART_MAIN | LV_STATE_DEFAULT);
             lv_obj_set_style_text_color(title, lv_color_hex(0xe74c3c), LV_PART_MAIN | LV_STATE_DEFAULT);
             lv_obj_set_align(title, LV_ALIGN_TOP_MID);
             lv_obj_set_y(title, 10);
 
             lv_obj_t *msg = lv_label_create(card);
             lv_label_set_text(msg, "External GUI config required!\nSD Card missing or unformatted.");
-            lv_obj_set_style_text_font(msg, &lv_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_obj_set_style_text_font(msg, &ui_font_font0, LV_PART_MAIN | LV_STATE_DEFAULT);
             lv_obj_set_style_text_color(msg, lv_color_white(), LV_PART_MAIN | LV_STATE_DEFAULT);
             lv_obj_set_align(msg, LV_ALIGN_CENTER);
             lv_obj_set_y(msg, -10);
@@ -173,14 +173,14 @@ static void sd_show_error_popup(const char *reason) {
 
     lv_obj_t *title = lv_label_create(card);
     lv_label_set_text(title, "Format Failed!");
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_24, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(title, &ui_font_font2, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_color(title, lv_color_hex(0xe74c3c), LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_align(title, LV_ALIGN_TOP_MID);
     lv_obj_set_y(title, 10);
 
     lv_obj_t *msg = lv_label_create(card);
     lv_label_set_text(msg, reason ? reason : "Could not write partition table.\nCheck SD card hardware.");
-    lv_obj_set_style_text_font(msg, &lv_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(msg, &ui_font_font0, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_color(msg, lv_color_white(), LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_align(msg, LV_ALIGN_CENTER);
     lv_obj_set_y(msg, -10);
@@ -272,7 +272,7 @@ static void sd_show_mismatch_popup(const char *found_label, const char *expected
 
     lv_obj_t *title = lv_label_create(card);
     lv_label_set_text(title, "SD Card Mismatch!");
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_24, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(title, &ui_font_font2, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_color(title, lv_color_hex(0xe74c3c), LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_align(title, LV_ALIGN_TOP_MID);
     lv_obj_set_y(title, 5);
@@ -283,7 +283,7 @@ static void sd_show_mismatch_popup(const char *found_label, const char *expected
 
     lv_obj_t *msg = lv_label_create(card);
     lv_label_set_text(msg, msg_buf);
-    lv_obj_set_style_text_font(msg, &lv_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(msg, &ui_font_font0, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_color(msg, lv_color_white(), LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_align(msg, LV_ALIGN_CENTER);
     lv_obj_set_y(msg, -15);
@@ -340,7 +340,7 @@ static void sd_show_confirm_dialog(uint8_t format_type)
 
 	lv_obj_t *title = lv_label_create(s_confirm_box);
 	lv_label_set_text(title, format_type == 0 ? "Format Logs?" : "Wipe SD Card?");
-	lv_obj_set_style_text_font(title, &lv_font_montserrat_24,
+	lv_obj_set_style_text_font(title, &ui_font_font2,
 							   LV_PART_MAIN | LV_STATE_DEFAULT);
 	lv_obj_set_style_text_color(title, lv_color_hex(0xe74c3c),
 								LV_PART_MAIN | LV_STATE_DEFAULT);
@@ -356,7 +356,7 @@ static void sd_show_confirm_dialog(uint8_t format_type)
 	{
 		lv_label_set_text(msg, "WARNING: All partitions, configs\nand logs will be erased!");
 	}
-	lv_obj_set_style_text_font(msg, &lv_font_montserrat_20,
+	lv_obj_set_style_text_font(msg, &ui_font_font0,
 							   LV_PART_MAIN | LV_STATE_DEFAULT);
 	lv_obj_set_style_text_color(msg, lv_color_white(),
 								LV_PART_MAIN | LV_STATE_DEFAULT);
@@ -474,7 +474,7 @@ static void sd_create_modal(void)
 	/* Title positioned safely to the right of the back button */
 	lv_obj_t *title = lv_label_create(header);
 	lv_label_set_text(title, "SD Card Management");
-	lv_obj_set_style_text_font(title, &lv_font_montserrat_24, LV_PART_MAIN | LV_STATE_DEFAULT);
+	lv_obj_set_style_text_font(title, &ui_font_font2, LV_PART_MAIN | LV_STATE_DEFAULT);
 	lv_obj_set_style_text_color(title, lv_color_white(), LV_PART_MAIN | LV_STATE_DEFAULT);
 	lv_obj_set_align(title, LV_ALIGN_LEFT_MID);
 	lv_obj_set_pos(title, 120, 0);
@@ -482,14 +482,14 @@ static void sd_create_modal(void)
 	/* Information status area */
 	s_status_label = lv_label_create(s_sd_modal);
 	lv_label_set_text(s_status_label, "Status: Checking SD Card...");
-	lv_obj_set_style_text_font(s_status_label, &lv_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
+	lv_obj_set_style_text_font(s_status_label, &ui_font_font0, LV_PART_MAIN | LV_STATE_DEFAULT);
 	lv_obj_set_style_text_color(s_status_label, lv_color_hex(0x27AE60), LV_PART_MAIN | LV_STATE_DEFAULT);
 	lv_obj_set_align(s_status_label, LV_ALIGN_TOP_MID);
 	lv_obj_set_y(s_status_label, 95);
 
 	s_info_label = lv_label_create(s_sd_modal);
 	lv_label_set_text(s_info_label, "Min. size requirement: 4 GB");
-	lv_obj_set_style_text_font(s_info_label, &lv_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
+	lv_obj_set_style_text_font(s_info_label, &ui_font_font0, LV_PART_MAIN | LV_STATE_DEFAULT);
 	lv_obj_set_style_text_color(s_info_label, lv_color_hex(0xbdc3c7), LV_PART_MAIN | LV_STATE_DEFAULT);
 	lv_obj_set_align(s_info_label, LV_ALIGN_TOP_MID);
 	lv_obj_set_y(s_info_label, 130);
@@ -507,7 +507,7 @@ static void sd_create_modal(void)
 
 	lv_obj_t *lbl_logs = lv_label_create(s_btn_lfs);
 	lv_label_set_text(lbl_logs, LV_SYMBOL_TRASH "  Format LittleFS Part.");
-	lv_obj_set_style_text_font(lbl_logs, &lv_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
+	lv_obj_set_style_text_font(lbl_logs, &ui_font_font0, LV_PART_MAIN | LV_STATE_DEFAULT);
 	lv_obj_center(lbl_logs);
 
 	/* Action Button 2: Format Complete SD Card */
@@ -523,7 +523,7 @@ static void sd_create_modal(void)
 
 	lv_obj_t *lbl_full = lv_label_create(s_btn_full);
 	lv_label_set_text(lbl_full, LV_SYMBOL_REFRESH "  Format Full SD (FAT32+LFS)");
-	lv_obj_set_style_text_font(lbl_full, &lv_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
+	lv_obj_set_style_text_font(lbl_full, &ui_font_font0, LV_PART_MAIN | LV_STATE_DEFAULT);
 	lv_obj_center(lbl_full);
 
 	/* Action Button 3: Toggle USB Mass Storage */
@@ -539,7 +539,7 @@ static void sd_create_modal(void)
 
 	lv_obj_t *lbl_usb = lv_label_create(s_btn_usb);
 	lv_label_set_text(lbl_usb, LV_SYMBOL_USB "  Mount SD via USB (PC)");
-	lv_obj_set_style_text_font(lbl_usb, &lv_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
+	lv_obj_set_style_text_font(lbl_usb, &ui_font_font0, LV_PART_MAIN | LV_STATE_DEFAULT);
 	lv_obj_center(lbl_usb);
 
 	/* Busy spinner overlay */
