@@ -89,9 +89,10 @@ typedef struct __attribute__((packed)) {
 } lora_threshold_config_t;
 
 typedef struct __attribute__((packed)) {
-    char unit_system[16]; /* "metric" or "imperial" */
-    char volume_unit[16]; /* "liters", "m3", "gallons" */
-} tank_display_config_t;
+    char    unit_system[16]; /* "metric" or "imperial" */
+    char    volume_unit[16]; /* "liters", "m3", "gallons" */
+    uint8_t bar_scale_mode;  /* cistern_view horiz_bargraph: 0=LIN, 1=DS, 2=FOC (default FOC) */
+} tank_display_config_t;     /* layout must stay identical to main/lora/lora_model.h */
 
 typedef struct __attribute__((packed)) {
     bool     enabled;         /* Enable P2P Mesh features */
@@ -300,6 +301,12 @@ bool lorasensors_save_offset_to_sd(SdFat32 &sd, uint32_t dev_addr, const char *k
  *        One counter per device; survives a reboot so downlinks stay within MAX_FCNT_GAP.
  */
 bool lorasensors_save_fcnt_down_to_sd(SdFat32 &sd, uint32_t dev_addr, uint32_t fcnt_down);
+
+/**
+ * @brief Persist the cistern_view horiz_bargraph scale mode (0=LIN,1=DS,2=FOC) into a device's
+ *        JSON on FAT32 at display_config.cistern_view.horiz_bargraph.bar_scale_mode.
+ */
+bool lorasensors_save_display_mode_to_sd(SdFat32 &sd, uint32_t dev_addr, uint8_t mode);
 
 /**
  * @brief Atomically patch a specific threshold rule in a device's JSON on SD card

@@ -1350,6 +1350,30 @@ int rp2040_send_set_fcnt_down(uint32_t dev_addr, uint32_t fcnt_down) {
     return 0;
 }
 
+int rp2040_send_set_display_mode(uint32_t dev_addr, uint8_t mode) {
+    /* Fire-and-forget: the RP2040 persists the horiz_bargraph scale mode into the device JSON on
+     * FAT32 so it survives a reboot. Payload: [0x49][dev_addr 4][mode 1] */
+    uint8_t payload[6];
+    payload[0] = PKT_TYPE_CMD_SET_DISPLAY_MODE;
+    memcpy(&payload[1], &dev_addr, 4);
+    payload[5] = mode;
+
+    uint8_t cobs_buf[16];
+    cobs_encode_result ret = cobs_encode(cobs_buf, sizeof(cobs_buf), payload, sizeof(payload));
+    if (ret.status != COBS_ENCODE_OK) {
+        ESP_LOGE(TAG, "COBS encode failed for CMD_SET_DISPLAY_MODE");
+        return -1;
+    }
+    cobs_buf[ret.out_len] = 0x00;
+
+    int written = _uart_write_safe(ESP32_COMM_PORT_NUM, cobs_buf, ret.out_len + 1);
+    if (written <= 0) {
+        ESP_LOGE(TAG, "UART write failed for CMD_SET_DISPLAY_MODE");
+        return -1;
+    }
+    return 0;
+}
+
 int rp2040_send_neighbour_obs(uint16_t src_node, const uint8_t *entries, uint8_t count) {
     /* Fire-and-forget: [0x48][src(2)][count(1)][entries(count*6)][utc(4)]. The RP2040 folds these
      * into its neighbour table and persists a bounded LittleFS snapshot. */

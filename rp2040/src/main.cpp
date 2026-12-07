@@ -898,6 +898,19 @@ static void handle_packet(const uint8_t* buffer, size_t size)
             break;
         }
 
+        case PKT_TYPE_CMD_SET_DISPLAY_MODE: {
+            /* Payload: [1..4] dev_addr (uint32_t), [5] scale mode (0=LIN,1=DS,2=FOC). Fire-and-forget. */
+            if (size < 6) {
+                LogSerial.printf("RP2040: CMD_SET_DISPLAY_MODE payload too short (%u bytes)\r\n", (unsigned)size);
+                break;
+            }
+            uint32_t dev_addr = 0;
+            memcpy(&dev_addr, &buffer[1], 4);
+            uint8_t mode = buffer[5];
+            lorasensors_save_display_mode_to_sd(sd_card_get_fs(), dev_addr, mode);
+            break;
+        }
+
         case PKT_TYPE_NEIGHBOUR_OBS: {
             /* Payload: [1..2] src_node, [3] count, then count×{dev_addr(4),rssi(i8),snr(i8)}, [..4] utc.
              * Cheap: fold into the RAM table only; the snapshot is persisted later from loop1. */

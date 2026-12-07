@@ -89,9 +89,10 @@ typedef struct __attribute__((packed)) {
 } tank_geometry_t;
 
 typedef struct __attribute__((packed)) {
-    char unit_system[16];
-    char volume_unit[16];
-} tank_display_config_t;
+    char    unit_system[16];
+    char    volume_unit[16];
+    uint8_t bar_scale_mode;  /* cistern_view horiz_bargraph: 0=LIN, 1=DS, 2=FOC (default FOC) */
+} tank_display_config_t;     /* layout must stay identical to rp2040/src/lorasensors.hpp */
 
 typedef struct __attribute__((packed)) {
     char     rule_id[16];          /* "alarm_low", "alarm_frate" */

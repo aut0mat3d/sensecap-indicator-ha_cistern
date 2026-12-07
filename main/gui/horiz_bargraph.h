@@ -96,6 +96,17 @@ typedef enum {
 } horiz_bargraph_type_t;
 
 /**
+ * @brief Y-axis scaling mode. The scale operates on the visible bars (has_data) while the
+ *        configured device range stays in min_value/max_value.
+ */
+typedef enum {
+    HORIZ_BARGRAPH_SCALE_LIN = 0,   ///< Linear over the full device range (min_value..max_value)
+    HORIZ_BARGRAPH_SCALE_DS,        ///< Dynamic zoom to the data range with a lower padding
+    HORIZ_BARGRAPH_SCALE_FOC,       ///< Non-linear magnifier: data range gets the middle 50% of height
+    HORIZ_BARGRAPH_SCALE_COUNT
+} horiz_bargraph_scale_mode_t;
+
+/**
  * @brief Configuration for a single time zone within the multi-zone chart
  */
 typedef struct {
@@ -123,8 +134,13 @@ typedef struct {
     gui_alarm_level_t alarm_level[HORIZ_BARGRAPH_MAX_POINTS]; ///< Alarm level of the point (bar color)
     bool  has_data[HORIZ_BARGRAPH_MAX_POINTS];       ///< Presence flag: false if slot is an empty gap
     uint8_t data_count;                              ///< Current number of valid data slots
-    float min_value;                                 ///< Minimum Y-axis scale value
-    float max_value;                                 ///< Maximum Y-axis scale value
+    float min_value;                                 ///< Minimum of the configured device range
+    float max_value;                                 ///< Maximum of the configured device range
+
+    /* Scale mode: operates on the device range above; lv_chart range is derived internally */
+    uint8_t scale_mode;                              ///< horiz_bargraph_scale_mode_t (LIN/DS/FOC)
+    float   disp_min;                                ///< Lower edge of the currently shown band (for the footer)
+    float   disp_max;                                ///< Upper edge of the currently shown band (for the footer)
 
     /* Legacy / Single-zone axis labels */
     const char* axis_labels[HORIZ_BARGRAPH_MAX_LABELS]; ///< X-axis division label strings
@@ -150,6 +166,7 @@ typedef struct {
     lv_chart_series_t* series;  ///< Primary data series handle
     lv_obj_t* axis_labels_obj[HORIZ_BARGRAPH_MAX_LABELS]; ///< Header labels for zones or axis divisions
     lv_obj_t* zone_dividers[HORIZ_BARGRAPH_MAX_ZONES - 1]; ///< Vertical divider lines between zones
+    lv_obj_t* focus_line[2];    ///< FOC mode: thin horizontal lines marking the focus band edges
 } horiz_bargraph_t;
 
 /**
@@ -252,6 +269,38 @@ void horiz_bargraph_update_zone_data(horiz_bargraph_t *graph, uint8_t zone_idx,
  * @param max_val Maximum scale value.
  */
 void horiz_bargraph_set_range(horiz_bargraph_t *graph, float min_val, float max_val);
+
+/**
+ * @brief Set the Y-axis scaling mode (LIN / DS / FOC) and re-render with it.
+ *        The configured device range stays in min_value/max_value; DS and FOC derive the
+ *        visible band from the bars that carry data (has_data).
+ *
+ * @param graph Pointer to widget instance.
+ * @param mode  horiz_bargraph_scale_mode_t value.
+ */
+void horiz_bargraph_set_scale_mode(horiz_bargraph_t *graph, uint8_t mode);
+
+/**
+ * @brief Current scaling mode (horiz_bargraph_scale_mode_t).
+ */
+uint8_t horiz_bargraph_get_scale_mode(const horiz_bargraph_t *graph);
+
+/**
+ * @brief Re-apply the current scaling mode, e.g. after min_value/max_value changed.
+ *
+ * @param graph Pointer to widget instance.
+ */
+void horiz_bargraph_refresh_scale(horiz_bargraph_t *graph);
+
+/**
+ * @brief Read the band currently shown on the Y-axis (for a status/footer readout).
+ *        In LIN this is the device range, in DS/FOC the zoomed data band.
+ *
+ * @param graph   Pointer to widget instance.
+ * @param min_out Receives the lower band edge (may be NULL).
+ * @param max_out Receives the upper band edge (may be NULL).
+ */
+void horiz_bargraph_get_disp_range(const horiz_bargraph_t *graph, float *min_out, float *max_out);
 
 /**
  * @brief Set chart rendering type (bar, line, point).

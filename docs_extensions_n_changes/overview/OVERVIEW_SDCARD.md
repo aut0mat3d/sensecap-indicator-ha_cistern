@@ -49,7 +49,8 @@ Application-specific settings therefore never belong in a decoder file.
                        "interval_sec": 0 } },   // 0 = compute on every new packet (default); see below
   "thresholds": [ { "id", "key", "severity", "value_percent"|"value_threshold", "direction", "damping", "hysteresis[_percent]", "buzzer_mode" } ],
   "limits": { "<key>": { "val_min", "val_max", "cap_min", "cap_max" } },
-  "display_config": { "unit_system": "metric", "volume_unit": "m3" },
+  "display_config": { "unit_system": "metric", "volume_unit": "m3",
+    "cistern_view": { "horiz_bargraph": { "bar_scale_mode": "foc" } } },
   "mqtt": {                              // optional, per key; only listed keys are published (OVERVIEW_DATAFLOW.md §7)
     "<key>": { "alarm": true },          // value + alarm state ("value": false = alarm state only)
     "<key2>": true,                      // value only

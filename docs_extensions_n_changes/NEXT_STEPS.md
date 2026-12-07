@@ -3,10 +3,33 @@
 Living document: status, running verifications, next feature and backlog. Update it at the end of a
 session; remove items once they are committed and verified.
 
-Last update: 2026-12-06. **rc1** (section 0): chart-query blocking + two boot-log-noise fixes, flashed
-and baked on the listener. **Beta 2** (commit "feat: beta 2 ..."): the fixes of section 1 are verified, the
+Last update: 2026-12-07. **rc2** (section 0b): horiz_bargraph scale modes (LIN/DS/FOC) with long-press
+cycling, footer readout, SD-persisted default (FOC). **rc1** (section 0): chart-query blocking + two
+boot-log-noise fixes, flashed and baked on the listener. **Beta 2** (commit "feat: beta 2 ..."): the fixes of section 1 are verified, the
 detail page of section 3 is verified on the test unit, `interval_sec` (3.4) still needs its field test. The outdated upstream
 `TASKS.md` and the archived `docs_extensions_n_changes/old/` were removed (git history keeps them).
+
+---
+
+## 0b. horiz_bargraph scale modes of 2026-12-07 — tag `rc2` (Phase 1 of the display-settings tree)
+
+The cistern history bars (`main/gui/horiz_bargraph.c`) got three Y-axis scaling modes so small changes
+near a full tank stay visible:
+* **LIN** linear over the device range; **DS** dynamic zoom to the data band (lower padding = 10% of
+  full scale); **FOC** non-linear magnifier (data band gets the middle 50% of height, two amber focus
+  lines). DS/FOC rescan the visible bars on each history refresh, not on every live tick.
+* **Long-press** on the bars cycles LIN→DS→FOC; short tap still opens the detail page
+  (`LV_EVENT_SHORT_CLICKED` vs `LV_EVENT_LONG_PRESSED`). Footer right shows the mode + band, e.g.
+  `Fokus 100-120 cm` (i18n EN+DE: Linear/Dynamic/Focus · Linear/Dynamisch/Fokus).
+* **Persisted** in the device JSON at `display_config.cistern_view.horiz_bargraph.bar_scale_mode`
+  (the view/widget settings tree, prepared for the later JSON-driven cistern_view). ESP32 cycles in
+  RAM and sends a debounced (~2.5 min) UART `0x49` (`rp2040_send_set_display_mode`); the RP2040 patches
+  the JSON (`lorasensors_save_display_mode_to_sd`). Default is **FOC** (JSON value + parse fallback).
+  `tank_display_config_t` gained `bar_scale_mode` on both MCUs (kept layout-identical).
+
+Open: verify end-to-end persistence on the device (change mode, wait ~2.5 min for the RP2040
+`Stored bar_scale_mode=…` log, reboot, mode sticks). Next: Phase 2 (brightness day-curve), Phase 3
+(generic lux-source auto-brightness). See the plan file.
 
 ---
 

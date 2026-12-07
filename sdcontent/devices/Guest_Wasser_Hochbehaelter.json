@@ -116,6 +116,9 @@
   },
   "display_config": {
     "unit_system": "metric",
-    "volume_unit": "m3"
+    "volume_unit": "m3",
+    "cistern_view": {
+      "horiz_bargraph": { "bar_scale_mode": "foc" }
+    }
   }
 }

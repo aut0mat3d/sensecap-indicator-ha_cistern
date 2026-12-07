@@ -77,6 +77,7 @@ enum pkt_type {
     PKT_TYPE_PUSH_MQTT_DEV        = 0x46,  /* RP2040 -> ESP32: MQTT key selection of one device (after its 0x3F) */
     PKT_TYPE_CMD_SET_FCNT_DOWN    = 0x47,  /* ESP32 -> RP2040: dev_addr(4) + fcnt_down(4): persist downlink counter into the device JSON (FAT32) */
     PKT_TYPE_NEIGHBOUR_OBS        = 0x48,  /* ESP32 -> RP2040: src_node(2) + count(1) + count×{dev_addr(4),rssi(int8),snr(int8)} + utc(4): mesh neighbour observations to archive (LittleFS) */
+    PKT_TYPE_CMD_SET_DISPLAY_MODE = 0x49,  /* ESP32 -> RP2040: dev_addr(4) + mode(1): persist horiz_bargraph scale mode into the device JSON (FAT32) */
     
 
     /* ── 0xA0..0xAF: Power, Hardware & Buzzer Control ─────────────────── */

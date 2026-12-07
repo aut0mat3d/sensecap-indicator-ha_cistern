@@ -33,6 +33,11 @@ const i18n_entry_t g_i18n_builtin_en[] = {
     {"status.estimated",    "Estimated"},
     {"status.offline",      "Offline"},
 
+    /* horiz_bargraph Y-axis scale modes (footer readout) */
+    {"gui.bar_mode.lin",    "Linear"},
+    {"gui.bar_mode.ds",     "Dynamic"},
+    {"gui.bar_mode.foc",    "Focus"},
+
     /* Generic Telemetry Keys */
     {"telemetry.level",     "Level:"},
     {"telemetry.rate",      "Rate of Change:"},

@@ -120,6 +120,7 @@ enum pkt_type_cmd
     PKT_TYPE_PUSH_MQTT_DEV        = 0x46,  /* RP2040 -> ESP32: MQTT key selection of one device (after its 0x3F) */
     PKT_TYPE_CMD_SET_FCNT_DOWN    = 0x47,  /* ESP32 -> RP2040: dev_addr(4) + fcnt_down(4): persist downlink counter into the device JSON (FAT32) */
     PKT_TYPE_NEIGHBOUR_OBS        = 0x48,  /* ESP32 -> RP2040: src_node(2) + count(1) + count×{dev_addr(4),rssi(int8),snr(int8)} + utc(4): mesh neighbour observations to archive (LittleFS) */
+    PKT_TYPE_CMD_SET_DISPLAY_MODE = 0x49,  /* ESP32 -> RP2040: dev_addr(4) + mode(1): persist horiz_bargraph scale mode into the device JSON (FAT32) */
 
 
     /* ── 0xA0..0xAF: Power, Hardware & Buzzer Control ─────────────────── */
@@ -272,6 +273,16 @@ int rp2040_send_set_offset(uint32_t dev_addr, const char *key,
  * @return 0 on success, negative on a UART error.
  */
 int rp2040_send_set_fcnt_down(uint32_t dev_addr, uint32_t fcnt_down);
+
+/**
+ * @brief Persist the cistern_view horiz_bargraph scale mode into the device JSON on the RP2040.
+ *        Fire-and-forget; stored at display_config.cistern_view.horiz_bargraph.bar_scale_mode.
+ *
+ * @param dev_addr Device network address.
+ * @param mode     Scale mode (0=LIN, 1=DS, 2=FOC).
+ * @return 0 on success, negative on a UART error.
+ */
+int rp2040_send_set_display_mode(uint32_t dev_addr, uint8_t mode);
 
 /**
  * @brief Forward mesh NEIGHBOUR observations to the RP2040 for archiving.

@@ -62,6 +62,15 @@ static bool   s_dev_cfg_applied = false;
 static uint32_t s_media_rev_applied = 0; /* Last applied media_standards revision (0 = none) */
 static time_t s_last_rx_time = 0;
 
+/* horiz_bargraph Y-axis scale mode (LIN/DS/FOC), cycled by long-press on the history bars.
+ * Default FOC; the persisted value from the device JSON overrides it once the config arrives. */
+#define BAR_MODE_PERSIST_DELAY_MS 150000u   /* debounce: persist to SD ~2.5 min after the last change */
+static uint8_t  s_bar_mode = HORIZ_BARGRAPH_SCALE_FOC;
+static bool     s_bar_mode_loaded = false;  /* persisted mode applied from the streamed device config */
+static bool     s_bar_mode_dirty = false;   /* user changed the mode, SD persist pending */
+static uint32_t s_bar_mode_dirty_ms = 0;    /* lv_tick at the last change (debounce window) */
+static void cistern_update_bar_footer(void);
+
 /**
  * @brief Resolve display scale (from device limits) and depth alarm levels (from device thresholds).
  * @return true if device configuration was found in RAM, false if fallback defaults were used.
@@ -232,6 +241,22 @@ static bool cistern_apply_depth_config(void) {
     vert_graph_set_alarm_levels(&s_vert_graph, alm_min, alm_max, hyst_min, hyst_max);
     s_horiz_graph.min_value = min_d;
     s_horiz_graph.max_value = max_d;
+    horiz_bargraph_refresh_scale(&s_horiz_graph);   /* re-fit the active scale to the real range */
+
+    /* Apply the persisted scale mode once, when the device config first becomes available.
+     * Later calls (e.g. after a threshold edit) must not override a mode the user just picked. */
+    if (!s_bar_mode_loaded) {
+        lora_device_config_t *dev = lora_model_get_device_by_addr(CISTERN_DEV_ADDR);
+        if (dev && dev->enabled) {
+            uint8_t m = dev->display_cfg.bar_scale_mode;
+            if (m < HORIZ_BARGRAPH_SCALE_COUNT) {
+                s_bar_mode = m;
+                horiz_bargraph_set_scale_mode(&s_horiz_graph, s_bar_mode);
+                cistern_update_bar_footer();
+            }
+            s_bar_mode_loaded = true;
+        }
+    }
 
     uint8_t flags = ((sev_min == GUI_ALARM_WARNING) ? CHART_ALARM_MIN_IS_WARNING : 0) |
                     ((sev_max == GUI_ALARM_WARNING) ? CHART_ALARM_MAX_IS_WARNING : 0);
@@ -275,6 +300,18 @@ static void cistern_clock_timer_cb(lv_timer_t *timer) {
         gui_footer_set_left_text(date_buf);
     } else {
         gui_footer_set_left_text("Warte auf Zeitsync...");
+    }
+
+    /* 1b. Footer right: keep the bar scale mode + band readout in sync with the live data */
+    cistern_update_bar_footer();
+
+    /* 1c. Persist a changed scale mode to SD once the user has stopped cycling (debounced), so a
+     * burst of long-presses results in a single device-JSON write-back on the RP2040. */
+    if (s_bar_mode_dirty && lv_tick_elaps(s_bar_mode_dirty_ms) > BAR_MODE_PERSIST_DELAY_MS) {
+        if (rp2040_send_set_display_mode(CISTERN_DEV_ADDR, s_bar_mode) == 0) {
+            s_bar_mode_dirty = false;
+            ESP_LOGI(TAG, "Persisted horiz_bargraph scale mode %u to SD", s_bar_mode);
+        }
     }
 
     /* 2. Check for completed chart archive responses via non-blocking handshake */
@@ -392,7 +429,28 @@ static void cistern_create_battery_icon(void) {
     s_battery_icon_created = (battery_icon_init(&s_battery_icon) == 0);
 }
 
-/* Level history tapped: flow rate and level trend page, last 24 h */
+/* i18n name of a bar scale mode (Linear / Dynamic·Dynamisch / Focus·Fokus) */
+static const char *cistern_bar_mode_label(uint8_t mode) {
+    switch (mode) {
+        case HORIZ_BARGRAPH_SCALE_DS:  return gui_i18n_get("gui.bar_mode.ds");
+        case HORIZ_BARGRAPH_SCALE_FOC: return gui_i18n_get("gui.bar_mode.foc");
+        case HORIZ_BARGRAPH_SCALE_LIN:
+        default:                       return gui_i18n_get("gui.bar_mode.lin");
+    }
+}
+
+/* Footer (right): current bar scale mode and the band it shows, e.g. "Dynamisch 100-120 cm".
+ * Depth on the cistern page is always cm, so the unit is fixed here. */
+static void cistern_update_bar_footer(void) {
+    float lo = 0.0f, hi = 0.0f;
+    horiz_bargraph_get_disp_range(&s_horiz_graph, &lo, &hi);
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%s %d-%d cm", cistern_bar_mode_label(s_bar_mode),
+             (int)(lo + 0.5f), (int)(hi + 0.5f));
+    gui_footer_set_right_text(buf);
+}
+
+/* Level history tapped (short click): flow rate and level trend page, last 24 h */
 static void on_horiz_graph_clicked(lv_event_t *e) {
     (void)e;
     key_detail_opts_t opts = {
@@ -405,6 +463,18 @@ static void on_horiz_graph_clicked(lv_event_t *e) {
         .preset_idx = KEY_DETAIL_PRESET_24H,
     };
     key_detail_view_show_ex(&opts);
+}
+
+/* Level history long-pressed: cycle the Y-axis scale mode LIN -> DS -> FOC -> LIN */
+static void on_horiz_graph_long_pressed(lv_event_t *e) {
+    (void)e;
+    s_bar_mode = (uint8_t)((s_bar_mode + 1) % HORIZ_BARGRAPH_SCALE_COUNT);
+    horiz_bargraph_set_scale_mode(&s_horiz_graph, s_bar_mode);
+    cistern_update_bar_footer();
+    /* Mark for a debounced persist: the SD write-back fires only after the user stops cycling */
+    s_bar_mode_dirty = true;
+    s_bar_mode_dirty_ms = lv_tick_get();
+    ESP_LOGI(TAG, "horiz_bargraph scale mode -> %s", cistern_bar_mode_label(s_bar_mode));
 }
 
 static void on_vert_graph_clicked(lv_event_t *e) {
@@ -556,8 +626,15 @@ int cistern_view_init(void) {
     s_horiz_graph.max_value = max_depth_cm;
     s_horiz_graph.bar_color = lv_color_hex(0x3498DB);
     s_horiz_graph.chart_type = HORIZ_BARGRAPH_TYPE_BAR;
-    s_horiz_graph.click_cb = on_horiz_graph_clicked;
+    s_horiz_graph.click_cb = NULL;   /* taps handled directly below to split short-click vs long-press */
     horiz_bargraph_init(&s_horiz_graph);
+
+    /* Short click opens the detail page; long press cycles the Y-axis scale mode (LIN/DS/FOC).
+     * SHORT_CLICKED (not CLICKED) so a long press does not also open the detail page on release. */
+    if (s_horiz_graph.container) {
+        lv_obj_add_event_cb(s_horiz_graph.container, on_horiz_graph_clicked, LV_EVENT_SHORT_CLICKED, NULL);
+        lv_obj_add_event_cb(s_horiz_graph.container, on_horiz_graph_long_pressed, LV_EVENT_LONG_PRESSED, NULL);
+    }
 
     /* Configure 4 zones: 7 (days) + 12 (2h) + 11 (5min) + 1 (live) = 31 bars */
     const horiz_bargraph_zone_t zones[4] = {
@@ -568,6 +645,8 @@ int cistern_view_init(void) {
     };
     horiz_bargraph_set_zones(&s_horiz_graph, zones, 4);
     horiz_bargraph_clear_all(&s_horiz_graph);
+    horiz_bargraph_set_scale_mode(&s_horiz_graph, s_bar_mode);
+    cistern_update_bar_footer();
     s_initial_chart_loaded = false;
 
     /* Register subscriptions in chart_query_scheduler */

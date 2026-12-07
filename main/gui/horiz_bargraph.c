@@ -95,6 +95,156 @@ static void horiz_bargraph_draw_task_cb(lv_event_t *e) {
     }
 }
 
+/* ── Y-axis scaling (LIN / DS / FOC) ───────────────────────────────────────
+ * The configured device range stays in min_value/max_value. LIN renders it 1:1; DS zooms the
+ * lv_chart range to the data band (with a lower padding); FOC keeps the lv_chart range at 0..100
+ * and pre-warps each value through a piecewise-linear curve so the data band gets the middle 50%
+ * of the height (a magnifier). disp_min/disp_max always hold the band shown (for the footer); in
+ * FOC they also are the focus-band edges used by the warp.
+ * All helpers below assume the LVGL lock is already held by the caller. */
+
+/* FOC height split: data band gets the middle, an empty side donates its 25% share to the band. */
+static void _foc_fractions(bool has_bottom, bool has_top, float *fb, float *ff, float *ft) {
+    float b = has_bottom ? 0.25f : 0.0f;
+    float t = has_top    ? 0.25f : 0.0f;
+    *fb = b;
+    *ft = t;
+    *ff = 1.0f - b - t;
+}
+
+/* Map a raw value to the int the lv_chart stores: raw in LIN/DS (the range zooms), warped in FOC. */
+static int32_t _chart_val(const horiz_bargraph_t *graph, float raw) {
+    if (graph->scale_mode != HORIZ_BARGRAPH_SCALE_FOC) {
+        return (int32_t)(raw + 0.5f);
+    }
+    float full_min = graph->min_value;
+    float full_max = graph->max_value;
+    if (full_max <= full_min) full_max = full_min + 1.0f;
+    float lo = graph->disp_min, hi = graph->disp_max;
+    if (hi <= lo) hi = lo + 1.0f;
+    bool has_bottom = (lo > full_min + 0.01f);
+    bool has_top    = (hi < full_max - 0.01f);
+    float fb, ff, ft;
+    _foc_fractions(has_bottom, has_top, &fb, &ff, &ft);
+
+    float w;
+    if (raw <= lo) {
+        w = has_bottom ? fb * 100.0f * ((raw - full_min) / (lo - full_min)) : 0.0f;
+    } else if (raw <= hi) {
+        w = fb * 100.0f + ff * 100.0f * ((raw - lo) / (hi - lo));
+    } else {
+        w = (fb + ff) * 100.0f + (has_top ? ft * 100.0f * ((raw - hi) / (full_max - hi)) : 0.0f);
+    }
+    if (w < 0.0f) w = 0.0f;
+    if (w > 100.0f) w = 100.0f;
+    return (int32_t)(w + 0.5f);
+}
+
+/* Re-push every stored value into the chart through the current scaling. */
+static void _reapply_values(horiz_bargraph_t *graph) {
+    for (uint8_t i = 0; i < graph->data_count; i++) {
+        int32_t v = graph->has_data[i] ? _chart_val(graph, graph->data[i]) : 0;
+        lv_chart_set_value_by_id(graph->chart, graph->series, i, v);
+    }
+}
+
+static void _hide_focus_lines(horiz_bargraph_t *graph) {
+    for (uint8_t k = 0; k < 2; k++) {
+        if (graph->focus_line[k]) lv_obj_add_flag(graph->focus_line[k], LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+/* FOC only: two thin lines marking where the magnified data band begins and ends. */
+static void _position_focus_lines(horiz_bargraph_t *graph, float lo, float hi,
+                                  float full_min, float full_max) {
+    bool has_bottom = (lo > full_min + 0.01f);
+    bool has_top    = (hi < full_max - 0.01f);
+    float fb, ff, ft;
+    _foc_fractions(has_bottom, has_top, &fb, &ff, &ft);
+    float fracs[2] = { fb, fb + ff };   /* cumulative fraction (from bottom) of each band edge */
+
+    int16_t cx = (int16_t)lv_obj_get_x(graph->chart);
+    int16_t cy = (int16_t)lv_obj_get_y(graph->chart);
+    int16_t cw = (int16_t)lv_obj_get_width(graph->chart);
+    int16_t ch = (int16_t)lv_obj_get_height(graph->chart);
+    if (cw <= 0 || ch <= 0) return;
+
+    for (uint8_t k = 0; k < 2; k++) {
+        if (!graph->focus_line[k]) {
+            graph->focus_line[k] = lv_obj_create(graph->container);
+            lv_obj_remove_flag(graph->focus_line[k], LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_remove_flag(graph->focus_line[k], LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_style_radius(graph->focus_line[k], 0, LV_PART_MAIN);
+            lv_obj_set_style_border_width(graph->focus_line[k], 0, LV_PART_MAIN);
+            lv_obj_set_style_pad_all(graph->focus_line[k], 0, LV_PART_MAIN);
+            lv_obj_set_style_bg_color(graph->focus_line[k], lv_color_hex(0xE0A020), LV_PART_MAIN);
+            lv_obj_set_style_bg_opa(graph->focus_line[k], LV_OPA_80, LV_PART_MAIN);
+        }
+        int16_t ly = (int16_t)(cy + (int16_t)(ch * (1.0f - fracs[k])));
+        lv_obj_set_size(graph->focus_line[k], cw, 1);
+        lv_obj_set_pos(graph->focus_line[k], cx, ly);
+        lv_obj_remove_flag(graph->focus_line[k], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(graph->focus_line[k]);
+    }
+}
+
+/* Rescan the data band over the visible bars and re-render in the current scaling mode. */
+static void _recompute_scale(horiz_bargraph_t *graph) {
+    if (!graph || !graph->chart) return;
+
+    float full_min = graph->min_value;
+    float full_max = graph->max_value;
+    if (full_max <= full_min) full_max = full_min + 1.0f;
+
+    bool  any = false;
+    float dmin = full_min, dmax = full_max;
+    for (uint8_t i = 0; i < graph->data_count; i++) {
+        if (!graph->has_data[i]) continue;
+        float v = graph->data[i];
+        if (!any) { dmin = dmax = v; any = true; }
+        else { if (v < dmin) dmin = v; if (v > dmax) dmax = v; }
+    }
+    if (!any) { dmin = full_min; dmax = full_max; }
+
+    if (graph->scale_mode == HORIZ_BARGRAPH_SCALE_DS) {
+        float low = dmin - 0.10f * full_max;   /* lower padding = 10% of full scale */
+        if (low < full_min) low = full_min;
+        float up = dmax;
+        if (up > full_max) up = full_max;
+        if (up - low < 1.0f) {                 /* degenerate (all equal): small symmetric window */
+            float w = 0.05f * full_max;
+            low = dmin - w; if (low < full_min) low = full_min;
+            up  = dmax + w; if (up > full_max) up = full_max;
+            if (up - low < 1.0f) up = low + 1.0f;
+        }
+        graph->disp_min = low;
+        graph->disp_max = up;
+        lv_chart_set_range(graph->chart, LV_CHART_AXIS_PRIMARY_Y, (int32_t)low, (int32_t)up);
+        _reapply_values(graph);
+        _hide_focus_lines(graph);
+    } else if (graph->scale_mode == HORIZ_BARGRAPH_SCALE_FOC) {
+        float lo = dmin, hi = dmax;
+        if (hi - lo < 1.0f) {                  /* degenerate: small window becomes the focus band */
+            float w = 0.05f * full_max;
+            lo = dmin - w; if (lo < full_min) lo = full_min;
+            hi = dmax + w; if (hi > full_max) hi = full_max;
+            if (hi - lo < 1.0f) hi = lo + 1.0f;
+        }
+        graph->disp_min = lo;
+        graph->disp_max = hi;
+        lv_chart_set_range(graph->chart, LV_CHART_AXIS_PRIMARY_Y, 0, 100);
+        _reapply_values(graph);                /* _chart_val warps using disp_min/disp_max */
+        _position_focus_lines(graph, lo, hi, full_min, full_max);
+    } else {                                   /* LIN */
+        graph->disp_min = full_min;
+        graph->disp_max = full_max;
+        lv_chart_set_range(graph->chart, LV_CHART_AXIS_PRIMARY_Y, (int32_t)full_min, (int32_t)full_max);
+        _reapply_values(graph);
+        _hide_focus_lines(graph);
+    }
+    lv_chart_refresh(graph->chart);
+}
+
 static void _horiz_bargraph_update_internal(horiz_bargraph_t *graph, const float *new_data,
                                             const bool *is_estimated, const gui_alarm_level_t *alarm_level,
                                             uint8_t count) {
@@ -113,10 +263,12 @@ static void _horiz_bargraph_update_internal(horiz_bargraph_t *graph, const float
 
     lv_chart_set_point_count(graph->chart, copy_count > 0 ? copy_count : 1);
     for (uint8_t i = 0; i < copy_count; i++) {
-        int32_t pt_val = graph->has_data[i] ? (int32_t)(graph->data[i] + 0.5f) : 0;
+        int32_t pt_val = graph->has_data[i] ? _chart_val(graph, graph->data[i]) : 0;
         lv_chart_set_value_by_id(graph->chart, graph->series, i, pt_val);
     }
-    lv_chart_refresh(graph->chart);
+
+    /* Re-fit the scale to the new data set (DS/FOC rescan; LIN keeps the device range) */
+    _recompute_scale(graph);
 
     /* Update internal bezel color based on real-time alarm state */
     _horiz_bargraph_refresh_border(graph);
@@ -178,6 +330,11 @@ int horiz_bargraph_init(horiz_bargraph_t *graph) {
     for (uint8_t i = 0; i < HORIZ_BARGRAPH_MAX_ZONES - 1; i++) {
         graph->zone_dividers[i] = NULL;
     }
+    graph->focus_line[0] = NULL;
+    graph->focus_line[1] = NULL;
+    /* Scale mode defaults to the device range shown 1:1; disp range tracks what is drawn */
+    graph->disp_min = graph->min_value;
+    graph->disp_max = graph->max_value;
 
     uint16_t chart_w = (graph->width > 12) ? (graph->width - 12) : 50;
     uint16_t chart_h = (graph->height > chart_top_offset + 12) ? (graph->height - chart_top_offset - 12) : 30;
@@ -259,7 +416,8 @@ void horiz_bargraph_update_point(horiz_bargraph_t *graph, uint8_t index, float v
     graph->alarm_level[index] = is_invalid ? GUI_ALARM_NONE : alarm_level;
     if (index >= graph->data_count) graph->data_count = index + 1;
     if (index < lv_chart_get_point_count(graph->chart)) {
-        lv_chart_set_value_by_id(graph->chart, graph->series, index, is_invalid ? 0 : (int32_t)(value + 0.5f));
+        lv_chart_set_value_by_id(graph->chart, graph->series, index,
+                                 is_invalid ? 0 : _chart_val(graph, value));
         lv_chart_refresh(graph->chart);
     }
 
@@ -459,7 +617,8 @@ void horiz_bargraph_update_zone_data(horiz_bargraph_t *graph, uint8_t zone_idx,
                 }
                 graph->alarm_level[target_idx] = lvl;
 
-                lv_chart_set_value_by_id(graph->chart, graph->series, target_idx, is_no_data ? 0 : (int32_t)(pt->value + 0.5f));
+                lv_chart_set_value_by_id(graph->chart, graph->series, target_idx,
+                                         is_no_data ? 0 : _chart_val(graph, pt->value));
             }
         }
     }
@@ -467,7 +626,15 @@ void horiz_bargraph_update_zone_data(horiz_bargraph_t *graph, uint8_t zone_idx,
     /* Refresh internal bezel color based on active alarm status */
     _horiz_bargraph_refresh_border(graph);
 
-    lv_chart_refresh(graph->chart);
+    /* Periodic (history) zone update -> rescan the band for DS/FOC. The live zone (the last one)
+     * only sets its single value with the current scaling, so the band stays steady between the
+     * 5-minute history refreshes instead of jumping on every live packet. */
+    bool is_live_zone = (graph->zone_count > 1 && zone_idx == graph->zone_count - 1);
+    if (!is_live_zone) {
+        _recompute_scale(graph);
+    } else {
+        lv_chart_refresh(graph->chart);
+    }
     lv_port_sem_give();
 }
 
@@ -476,9 +643,33 @@ void horiz_bargraph_set_range(horiz_bargraph_t *graph, float min_val, float max_
     lv_port_sem_take();
     graph->min_value = min_val;
     graph->max_value = max_val;
-    lv_chart_set_range(graph->chart, LV_CHART_AXIS_PRIMARY_Y, (int32_t)min_val, (int32_t)max_val);
-    lv_chart_refresh(graph->chart);
+    _recompute_scale(graph);   /* re-render in the active scaling mode with the new device range */
     lv_port_sem_give();
+}
+
+void horiz_bargraph_set_scale_mode(horiz_bargraph_t *graph, uint8_t mode) {
+    if (!graph || !graph->chart || mode >= HORIZ_BARGRAPH_SCALE_COUNT) return;
+    lv_port_sem_take();
+    graph->scale_mode = mode;
+    _recompute_scale(graph);
+    lv_port_sem_give();
+}
+
+uint8_t horiz_bargraph_get_scale_mode(const horiz_bargraph_t *graph) {
+    return graph ? graph->scale_mode : HORIZ_BARGRAPH_SCALE_LIN;
+}
+
+void horiz_bargraph_refresh_scale(horiz_bargraph_t *graph) {
+    if (!graph || !graph->chart) return;
+    lv_port_sem_take();
+    _recompute_scale(graph);
+    lv_port_sem_give();
+}
+
+void horiz_bargraph_get_disp_range(const horiz_bargraph_t *graph, float *min_out, float *max_out) {
+    if (!graph) return;
+    if (min_out) *min_out = graph->disp_min;
+    if (max_out) *max_out = graph->disp_max;
 }
 
 void horiz_bargraph_set_type(horiz_bargraph_t *graph, horiz_bargraph_type_t chart_type) {
@@ -527,6 +718,8 @@ void horiz_bargraph_destroy(horiz_bargraph_t *graph) {
     for (uint8_t i = 0; i < HORIZ_BARGRAPH_MAX_LABELS; i++) {
         graph->axis_labels_obj[i] = NULL;
     }
+    graph->focus_line[0] = NULL;
+    graph->focus_line[1] = NULL;
     lv_port_sem_give();
 }
 
