@@ -80,7 +80,12 @@ Brightness control (ESP32, NVS blob `bl_ctrl`, versioned, independent of the leg
   (0.1% steps) for fine control. % is stored/learned as whole percent.
 * **Day curve** (`BL_MODE_SCHEDULE`): 4 anchors Morning/Noon/Evening/Night (time + %, Night optional),
   linear interpolation with midnight wrap, evaluated every 30 s at valid time; the day-off `Night`
-  anchor only dims. Default curve 06:00/60, 12:00/95, 19:00/55, 23:00/12. Mode default MANUAL.
+  anchor only dims. **Field-tuned defaults (2026-12-08):** mode default **SCHEDULE** (Auto is the
+  out-of-the-box behaviour; falls back to the manual brightness until the clock is synced), curve
+  06:00/50, 12:00/50, 19:00/39, 22:30/30, manual-brightness fallback 50 %, night display-off **OFF**
+  by default (preset 23:00→05:30 if enabled). Applies to freshly flashed units; existing units keep
+  their NVS. Readable/settable over tty via `display_get` / `display_set` (OVERVIEW_ESP32 tooling);
+  `lux_source` reports `avail=0` (no lux datapoint source exists yet — Phase 3).
 * **Learning:** in Auto, moving the brightness slider shifts **both** anchors bounding "now" toward the
   chosen %, weighted by temporal proximity (`dA=(1-pos)*k`, `dB=pos*k`, `k=D/((1-pos)^2+pos^2)`), so the
   curve passes through the chosen % exactly now (persisted, debounced to the 30 s tick). The nearer anchor

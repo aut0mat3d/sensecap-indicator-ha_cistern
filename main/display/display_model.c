@@ -156,20 +156,23 @@ static void _lcd_bl_off(void) {
 static void _bl_ctrl_defaults(struct view_data_bl_ctrl* c) {
 	memset(c, 0, sizeof(*c));
 	c->version = BL_CTRL_VERSION;
-	c->mode = BL_MODE_MANUAL;   /* no behavior change until the user enables the curve */
-	/* Sensible default day curve (local time): Morning, Noon, Evening, Night */
-	c->anchor[0].enabled = true; c->anchor[0].min_of_day = 6 * 60;  c->anchor[0].pct = 60;
-	c->anchor[1].enabled = true; c->anchor[1].min_of_day = 12 * 60; c->anchor[1].pct = 95;
-	c->anchor[2].enabled = true; c->anchor[2].min_of_day = 19 * 60; c->anchor[2].pct = 55;
-	c->anchor[3].enabled = true; c->anchor[3].min_of_day = 23 * 60; c->anchor[3].pct = 12;
+	/* Field-tuned default (2026-12-08): the day curve (Auto/SCHEDULE) is the out-of-the-box
+	 * behaviour now; before the clock is synced SCHEDULE falls back to the manual brightness, so a
+	 * fresh unit still shows a sane level. Night display-off stays OFF by default (user's choice). */
+	c->mode = BL_MODE_SCHEDULE;
+	/* Default day curve (local time): Morning, Noon, Evening, Night */
+	c->anchor[0].enabled = true; c->anchor[0].min_of_day = 6 * 60;       c->anchor[0].pct = 50;
+	c->anchor[1].enabled = true; c->anchor[1].min_of_day = 12 * 60;      c->anchor[1].pct = 50;
+	c->anchor[2].enabled = true; c->anchor[2].min_of_day = 19 * 60;      c->anchor[2].pct = 39;
+	c->anchor[3].enabled = true; c->anchor[3].min_of_day = 22 * 60 + 30; c->anchor[3].pct = 30;
 	/* Phase 3 lux-sensor defaults (reserved) */
 	c->lux_min = 10; c->lux_max = 1000;
 	c->sensor_bright_min = 10; c->sensor_bright_max = 100;
 	c->stale_hours = 6;
-	/* Night display-off window: off by default (no behavior change) */
+	/* Night display-off window: OFF by default (field preset 23:00 -> 05:30 if the user enables it). */
 	c->night_off_enabled = false;
 	c->night_off_from = 23 * 60;
-	c->night_off_to = 6 * 60;
+	c->night_off_to = 5 * 60 + 30;
 }
 
 /* Linear interpolation of the day curve at now_min (minute of local day) over the enabled
@@ -339,6 +342,17 @@ uint8_t display_bl_current_target(void) {
 	struct view_data_display d;
 	_display_cfg_get(&d);
 	return (uint8_t)d.brightness;
+}
+
+bool display_bl_lux_source(float* out_lux, uint32_t* out_dev_addr, uint32_t* out_age_s) {
+	/* Phase 3 hook: no brightness/lux datapoint is produced anywhere yet (the onboard sensor set is
+	 * CO2/TVOC/temp/humidity, no ambient-light part; a lux source would be a future external I2C
+	 * sensor or a LoRaWAN/MQTT datapoint named "brightness"/unit "lux"). Report "not available" so
+	 * the console query and a PC tool see SENSOR mode has no source yet. */
+	if(out_lux)      *out_lux = 0.0f;
+	if(out_dev_addr) *out_dev_addr = 0;
+	if(out_age_s)    *out_age_s = 0;
+	return false;
 }
 
 /* True while the local clock is inside the configured night display-off window (handles midnight). */
@@ -522,7 +536,7 @@ static void _display_cfg_restore(void) {
 			ESP_LOGI(TAG, "cfg read err:%d", ret);
 		}
 
-		cfg.brightness = 80;
+		cfg.brightness = 50;   /* field-tuned default (2026-12-08); also the pre-time-sync fallback */
 		cfg.sleep_mode_en = false;
 		cfg.sleep_mode_time_min = 0;
 		_display_cfg_set(&cfg);

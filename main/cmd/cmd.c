@@ -15,6 +15,7 @@
 #include "alarm_view.h"
 #include "bsp_lcd.h"
 #include "screenshot.h"
+#include "display_model.h"
 #include "settings_view.h"
 #include "lora_diag_view.h"
 #include "sd_view.h"
@@ -319,7 +320,124 @@ static int cmd_goto(int argc, char **argv) {
     return 0;
 }
 
+/* ── Commands: display_get / display_set ────────────────────────────────────
+ * Read and set everything the Display settings page controls, over the console,
+ * as parseable key=value lines, for a PC helper tool. Sets go through the same
+ * VIEW_EVENT_*_APPLY events the GUI posts (validation / persist / live apply). */
+
+static uint16_t hhmm_to_min(const char *s) {
+    int v = atoi(s);            /* "0600" -> 600, "2330" -> 2330 (decimal) */
+    int h = v / 100, m = v % 100;
+    if (h < 0) h = 0; if (h > 23) h = 23;
+    if (m < 0) m = 0; if (m > 59) m = 59;
+    return (uint16_t)(h * 60 + m);
+}
+
+static int cmd_display_get(int argc, char **argv) {
+    (void)argc; (void)argv;
+    struct view_data_bl_ctrl c;  display_bl_ctrl_get(&c);
+    struct view_data_display d;  _display_cfg_get(&d);
+    uint8_t cur = display_bl_current_target();
+    float lux = 0.0f; uint32_t luxdev = 0, luxage = 0;
+    bool luxok = display_bl_lux_source(&lux, &luxdev, &luxage);
+
+    printf("\nDISPLAY_BEGIN\n");
+    printf("mode=%u\n", c.mode);                               /* 0 manual, 1 schedule, 2 sensor */
+    printf("manual_pct=%d\n", d.brightness);
+    printf("sleep_en=%d sleep_min=%d\n", d.sleep_mode_en ? 1 : 0, d.sleep_mode_time_min);
+    for (int i = 0; i < BL_ANCHOR_COUNT; i++) {
+        printf("anchor%d en=%d time=%02u%02u pct=%u\n", i, c.anchor[i].enabled ? 1 : 0,
+               c.anchor[i].min_of_day / 60, c.anchor[i].min_of_day % 60, c.anchor[i].pct);
+    }
+    printf("nightoff en=%d from=%02u%02u to=%02u%02u\n", c.night_off_enabled ? 1 : 0,
+           c.night_off_from / 60, c.night_off_from % 60, c.night_off_to / 60, c.night_off_to % 60);
+    printf("lux lux_min=%u lux_max=%u bright_min=%u bright_max=%u stale_h=%u\n",
+           c.lux_min, c.lux_max, c.sensor_bright_min, c.sensor_bright_max, c.stale_hours);
+    printf("lux_source avail=%d dev=0x%08lX value=%.1f age_s=%lu\n",
+           luxok ? 1 : 0, (unsigned long)luxdev, (double)lux, (unsigned long)luxage);
+    printf("current_pct=%u\n", cur);
+    printf("DISPLAY_END\n");
+    return 0;
+}
+
+static int cmd_display_set(int argc, char **argv) {
+    if (argc < 3) {
+        printf("usage: display_set <key> <value...>\n"
+               "  mode <0|1|2>                          (0 manual, 1 schedule/auto, 2 sensor)\n"
+               "  manual <pct 1..100>                   manual brightness\n"
+               "  sleep <0|1> [minutes]                 inactivity sleep on/off (+ timeout)\n"
+               "  anchor <0..3> <0|1> <hhmm> <pct>      day-curve anchor: enabled, time, percent\n"
+               "  nightoff <0|1> <hhmm_from> <hhmm_to>  night display-off window\n"
+               "  lux <lmin> <lmax> <bmin> <bmax> <staleh>  sensor-mode mapping (Phase 3)\n");
+        return 1;
+    }
+    const char *key = argv[1];
+
+    if (!strcmp(key, "mode")) {
+        int m = atoi(argv[2]);
+        if (m < 0 || m > 2) { printf("mode must be 0..2\n"); return 1; }
+        struct view_data_bl_ctrl c; display_bl_ctrl_get(&c); c.mode = (uint8_t)m;
+        esp_event_post_to(view_event_handle, VIEW_EVENT_BASE, VIEW_EVENT_BL_CTRL_APPLY, &c, sizeof(c), portMAX_DELAY);
+    } else if (!strcmp(key, "manual")) {
+        int p = atoi(argv[2]); if (p < 1) p = 1; if (p > 100) p = 100;
+        struct view_data_display d; _display_cfg_get(&d); d.brightness = p;
+        esp_event_post_to(view_event_handle, VIEW_EVENT_BASE, VIEW_EVENT_DISPLAY_CFG_APPLY, &d, sizeof(d), portMAX_DELAY);
+    } else if (!strcmp(key, "sleep")) {
+        struct view_data_display d; _display_cfg_get(&d);
+        d.sleep_mode_en = (atoi(argv[2]) != 0);
+        if (argc >= 4) d.sleep_mode_time_min = atoi(argv[3]);
+        esp_event_post_to(view_event_handle, VIEW_EVENT_BASE, VIEW_EVENT_DISPLAY_CFG_APPLY, &d, sizeof(d), portMAX_DELAY);
+    } else if (!strcmp(key, "anchor")) {
+        if (argc < 6) { printf("usage: display_set anchor <0..3> <0|1> <hhmm> <pct>\n"); return 1; }
+        int i = atoi(argv[2]);
+        if (i < 0 || i >= BL_ANCHOR_COUNT) { printf("anchor index must be 0..%d\n", BL_ANCHOR_COUNT - 1); return 1; }
+        struct view_data_bl_ctrl c; display_bl_ctrl_get(&c);
+        c.anchor[i].enabled    = (atoi(argv[3]) != 0);
+        c.anchor[i].min_of_day = hhmm_to_min(argv[4]);
+        int p = atoi(argv[5]); if (p < 1) p = 1; if (p > 100) p = 100; c.anchor[i].pct = (uint8_t)p;
+        esp_event_post_to(view_event_handle, VIEW_EVENT_BASE, VIEW_EVENT_BL_CTRL_APPLY, &c, sizeof(c), portMAX_DELAY);
+    } else if (!strcmp(key, "nightoff")) {
+        if (argc < 5) { printf("usage: display_set nightoff <0|1> <hhmm_from> <hhmm_to>\n"); return 1; }
+        struct view_data_bl_ctrl c; display_bl_ctrl_get(&c);
+        c.night_off_enabled = (atoi(argv[2]) != 0);
+        c.night_off_from    = hhmm_to_min(argv[3]);
+        c.night_off_to      = hhmm_to_min(argv[4]);
+        esp_event_post_to(view_event_handle, VIEW_EVENT_BASE, VIEW_EVENT_BL_CTRL_APPLY, &c, sizeof(c), portMAX_DELAY);
+    } else if (!strcmp(key, "lux")) {
+        if (argc < 7) { printf("usage: display_set lux <lmin> <lmax> <bmin> <bmax> <staleh>\n"); return 1; }
+        struct view_data_bl_ctrl c; display_bl_ctrl_get(&c);
+        c.lux_min           = (uint16_t)atoi(argv[2]);
+        c.lux_max           = (uint16_t)atoi(argv[3]);
+        c.sensor_bright_min = (uint8_t)atoi(argv[4]);
+        c.sensor_bright_max = (uint8_t)atoi(argv[5]);
+        c.stale_hours       = (uint8_t)atoi(argv[6]);
+        esp_event_post_to(view_event_handle, VIEW_EVENT_BASE, VIEW_EVENT_BL_CTRL_APPLY, &c, sizeof(c), portMAX_DELAY);
+    } else {
+        printf("unknown key '%s' (try: display_set)\n", key);
+        return 1;
+    }
+    printf("display_set %s applied\n", key);
+    return 0;
+}
+
 static void register_lcd_diag(void) {
+    const esp_console_cmd_t display_get_cmd = {
+        .command = "display_get",
+        .help    = "Print all Display settings (mode, brightness, sleep, day-curve anchors, night-off, "
+                   "lux config + lux source status) as key=value lines for a PC tool",
+        .hint    = NULL,
+        .func    = &cmd_display_get,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&display_get_cmd));
+
+    const esp_console_cmd_t display_set_cmd = {
+        .command = "display_set",
+        .help    = "Set a Display setting: mode|manual|sleep|anchor|nightoff|lux (run without args for usage)",
+        .hint    = NULL,
+        .func    = &cmd_display_set,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&display_set_cmd));
+
     const esp_console_cmd_t goto_cmd = {
         .command = "goto",
         .help    = "Navigate the GUI to a named page (settings, lora, alarm, sd, thresholds, "
