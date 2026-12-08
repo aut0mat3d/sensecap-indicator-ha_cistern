@@ -33,11 +33,6 @@ static int64_t s_diag_touch_read_max_us = 0;
 static uint32_t s_diag_touch_err = 0;      /* failed touch reads in the period (I2C) */
 static int64_t s_diag_lock_hold_max_us = 0;
 static char    s_diag_lock_holder[16] = "-";
-/* Touch-quality diagnostics: how often we read while pressed, how many returned the SAME
- * coordinate as before (FT5x06 staleness), and the largest jump between consecutive reads. */
-static uint32_t s_diag_tp_reads = 0;
-static uint32_t s_diag_tp_dup = 0;
-static int32_t  s_diag_tp_jump_max = 0;
 static int64_t s_lock_take_us = 0;
 static int     s_lock_depth = 0;
 #endif
@@ -161,20 +156,6 @@ static void touchpad_read(lv_indev_t *indev, lv_indev_data_t *data)
         data->state = LV_INDEV_STATE_PRESSED;
         data->point.x = CONFIG_LCD_EVB_SCREEN_WIDTH - indev_data.x;
         data->point.y = CONFIG_LCD_EVB_SCREEN_HEIGHT - indev_data.y;
-#if LV_PORT_RENDER_DIAG
-        /* Touch quality while pressed: count reads, same-as-previous coords (staleness),
-         * and the largest jump between consecutive reads. */
-        s_diag_tp_reads++;
-        if (s_pressed) {
-            if (data->point.x == x && data->point.y == y) {
-                s_diag_tp_dup++;
-            } else {
-                int32_t jump = (data->point.x > x ? data->point.x - x : x - data->point.x) +
-                               (data->point.y > y ? data->point.y - y : y - data->point.y);
-                if (jump > s_diag_tp_jump_max) s_diag_tp_jump_max = jump;
-            }
-        }
-#endif
         x = data->point.x;
         y = data->point.y;
         s_pressed = true;
@@ -215,21 +196,16 @@ static void render_diag_cb(lv_event_t *e)
         /* RGB stream restarts after a bounce buffer desync (patched driver, components/esp_lcd) */
         uint32_t restarts = esp_lcd_rgb_panel_get_restart_count(bsp_lcd_get_panel_handle());
         ESP_LOGI(TAG, "[RENDER] %us: %lu frames, render avg %.1f ms, max %.1f ms, RGB restarts total %lu | "
-                      "touch gap max %.0f ms, touch read max %.1f ms, touch read errors %lu, lock hold max %.1f ms (%s) | "
-                      "tp reads %lu, dup %lu, jump max %ld px",
+                      "touch gap max %.0f ms, touch read max %.1f ms, touch read errors %lu, lock hold max %.1f ms (%s)",
                  (unsigned)(LV_PORT_RENDER_DIAG_PERIOD_MS / 1000), (unsigned long)s_frames,
                  (double)s_sum_us / (double)s_frames / 1000.0, (double)s_max_us / 1000.0,
                  (unsigned long)restarts,
                  (double)s_diag_touch_gap_max_us / 1000.0, (double)s_diag_touch_read_max_us / 1000.0,
-                 (unsigned long)s_diag_touch_err, (double)s_diag_lock_hold_max_us / 1000.0, s_diag_lock_holder,
-                 (unsigned long)s_diag_tp_reads, (unsigned long)s_diag_tp_dup, (long)s_diag_tp_jump_max);
+                 (unsigned long)s_diag_touch_err, (double)s_diag_lock_hold_max_us / 1000.0, s_diag_lock_holder);
         s_diag_touch_gap_max_us = 0;
         s_diag_touch_err = 0;
         s_diag_touch_read_max_us = 0;
         s_diag_lock_hold_max_us = 0;
-        s_diag_tp_reads = 0;
-        s_diag_tp_dup = 0;
-        s_diag_tp_jump_max = 0;
         strlcpy(s_diag_lock_holder, "-", sizeof(s_diag_lock_holder));
         s_period_start_us = now;
         s_frames = 0;
