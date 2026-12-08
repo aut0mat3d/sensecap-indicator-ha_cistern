@@ -81,9 +81,12 @@ Brightness control (ESP32, NVS blob `bl_ctrl`, versioned, independent of the leg
 * **Day curve** (`BL_MODE_SCHEDULE`): 4 anchors Morning/Noon/Evening/Night (time + %, Night optional),
   linear interpolation with midnight wrap, evaluated every 30 s at valid time; the day-off `Night`
   anchor only dims. Default curve 06:00/60, 12:00/95, 19:00/55, 23:00/12. Mode default MANUAL.
-* **Learning:** in Auto, moving the brightness slider adjusts the nearer surrounding anchor so the curve
-  passes through the chosen % now (persisted, debounced to the 30 s tick). The slider reflects the live
-  curve value when the page opens.
+* **Learning:** in Auto, moving the brightness slider shifts **both** anchors bounding "now" toward the
+  chosen %, weighted by temporal proximity (`dA=(1-pos)*k`, `dB=pos*k`, `k=D/((1-pos)^2+pos^2)`), so the
+  curve passes through the chosen % exactly now (persisted, debounced to the 30 s tick). The nearer anchor
+  absorbs more of the change (all of it at a slot edge, an even split at the midpoint); the bounded
+  denominator avoids the old "nearer-anchor-only" blow-up/clamping near `pos=0.5` (fixed 2026-12-08). The
+  slider reflects the live curve value when the page opens.
 * **Night-off window** (independent of the inactivity sleep): display off in a from/to window; a button
   click wakes it and keeps it on until the next window start. Fields reused the former `_reserved[5]`.
 * UI: scrollable Display page (fixed header so Back is always reachable), anchor-row editor + roller

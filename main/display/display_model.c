@@ -245,8 +245,12 @@ static int _bl_sorted_anchors(const struct view_data_bl_ctrl* c, int* out_idx,
 	return n;
 }
 
-/* Learn from a manual adjustment in SCHEDULE mode: move the nearer of the two anchors bounding
- * "now" so the curve passes through target_pct at the current time; the farther anchor stays put. */
+/* Learn from a manual adjustment in SCHEDULE mode: shift BOTH anchors bounding "now" toward
+ * target_pct, weighted by temporal proximity so the nearer anchor moves more, and the curve passes
+ * through target_pct at the current time. The weighting degenerates to "only the nearer anchor" at
+ * the slot edges and splits the change evenly at the midpoint. Unlike the old "nearer-only" solve
+ * (which divided by (1-pos) or pos and therefore blew up / saturated near pos=0.5), the denominator
+ * (1-pos)^2 + pos^2 stays in [0.5, 1], so the correction is always bounded and the slider sticks. */
 static void _bl_learn_current(uint8_t target_pct) {
 	time_t now = time(NULL);
 	if(!BL_TIME_VALID(now)) return;
@@ -296,20 +300,20 @@ static void _bl_learn_current(uint8_t target_pct) {
 
 	float pA = (float)_g_bl_ctrl.anchor[iA].pct;
 	float pB = (float)_g_bl_ctrl.anchor[iB].pct;
-	float tgt = (float)target_pct;
-	/* target = pA*(1-pos) + pB*pos ; keep the farther anchor fixed, solve for the nearer one */
-	if(pos < 0.5f)
-	{
-		float v = (tgt - pos * pB) / (1.0f - pos);        /* adjust A (nearer) */
-		int iv = (int)(v + 0.5f);
-		_g_bl_ctrl.anchor[iA].pct = (uint8_t)(iv < 1 ? 1 : (iv > 100 ? 100 : iv));
-	}
-	else
-	{
-		float v = (tgt - (1.0f - pos) * pA) / pos;         /* adjust B (nearer) */
-		int iv = (int)(v + 0.5f);
-		_g_bl_ctrl.anchor[iB].pct = (uint8_t)(iv < 1 ? 1 : (iv > 100 ? 100 : iv));
-	}
+	/* curve value now = pA*(1-pos) + pB*pos ; distribute the correction D over both anchors,
+	 * each weighted by its influence at "now" (A: 1-pos, B: pos). With k = D/((1-pos)^2+pos^2),
+	 * dA = (1-pos)*k and dB = pos*k, the new value is exactly target_pct, and the share goes to
+	 * whichever anchor is nearer (all to the nearer one at the edges, evenly split in the middle). */
+	float cur   = pA * (1.0f - pos) + pB * pos;
+	float D     = (float)target_pct - cur;
+	float denom = (1.0f - pos) * (1.0f - pos) + pos * pos;   /* in [0.5, 1], never ~0 */
+	float k     = (denom > 0.0f) ? D / denom : 0.0f;
+	float vA    = pA + (1.0f - pos) * k;
+	float vB    = pB + pos * k;
+	int   ia    = (int)(vA + (vA >= 0.0f ? 0.5f : -0.5f));
+	int   ib    = (int)(vB + (vB >= 0.0f ? 0.5f : -0.5f));
+	_g_bl_ctrl.anchor[iA].pct = (uint8_t)(ia < 1 ? 1 : (ia > 100 ? 100 : ia));
+	_g_bl_ctrl.anchor[iB].pct = (uint8_t)(ib < 1 ? 1 : (ib > 100 ? 100 : ib));
 	_g_bl_dirty = true;
 	xSemaphoreGive(_g_data_mutex);
 }
