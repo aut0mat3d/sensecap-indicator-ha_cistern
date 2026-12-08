@@ -13,7 +13,10 @@
 
 #define DISPLAY_CFG_STORAGE "display"
 #define BL_CTRL_STORAGE     "bl_ctrl"
-#define BL_SCHED_EVAL_US    (30ULL * 1000000ULL)  /* re-evaluate the day curve every 30 s */
+/* Re-evaluate the day curve roughly every 31 s. Deliberately a non-round period (31.019 s) so this
+ * periodic task does not phase-align / beat with the other round-number periodics (30 s [RENDER] and
+ * [RF] diagnostics, SNTP, ...) and pile up in the same tick. */
+#define BL_SCHED_EVAL_US    (31019ULL * 1000ULL)
 #define BL_TIME_VALID(t)    ((t) >= 1700000000)    /* epoch sanity: time has been synced */
 
 /* Perceptual backlight curve: the eye sees brightness logarithmically and the LED/PWM adds its own
