@@ -460,6 +460,24 @@ bool lora_model_request_downlink_setcounter(const char *device, uint32_t fcnt_do
  */
 bool lora_model_enqueue_time_broadcast(uint32_t utc_timestamp);
 
+/* ── Time provenance / quality ─────────────────────────────────────────────
+ * The mesh only adopts time of tier >= MESH and never ESTIMATED/NONE, so a node running on an
+ * SD-fallback guess (post-blackout) can never sync its peers (worst case 2). A node that had real
+ * NTP and kept running (USV) stays NTP tier and leads the mesh (worst case 1). */
+typedef enum {
+    TIME_TIER_NONE      = 0,   /* no valid time: live view + alarms may run, archiving must not */
+    TIME_TIER_ESTIMATED = 1,   /* SD-fallback guess: used locally, never propagated for sync */
+    TIME_TIER_MESH      = 2,   /* adopted from a peer whose chain roots in real NTP */
+    TIME_TIER_NTP       = 3,   /* our own SNTP (fresh, or free-running since it this power cycle) */
+} lora_time_tier_t;
+
+/** Mark our clock as freshly set by real NTP (SNTP). @p ntp_ref_utc = the sync time (origin ref). */
+void lora_time_mark_ntp(uint32_t ntp_ref_utc);
+/** Mark our clock as an SD-fallback estimate (never propagated to peers for sync). */
+void lora_time_mark_estimated(void);
+/** Current time tier (for the SNTP/SD-recovery guards). */
+lora_time_tier_t lora_time_tier_get(void);
+
 /* ── RF diagnostics (console) ──────────────────────────────────────────────
  * Safe to call from any task: the request is handed to the LoRa task, which owns the SX1262 and
  * runs it step by step (one radio access per cycle, never blocking). Results are logged with the

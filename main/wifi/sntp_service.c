@@ -36,8 +36,8 @@ void time_service_apply_sync(uint32_t utc_sec, uint8_t flag) {
 /* Callback when RP2040 returns last time from LittleFS */
 void time_service_on_recovered_time(uint32_t recovered_utc) {
     time_t current = time(NULL);
-    if (current >= 1700000000UL && s_time_synced_via_ntp) {
-        return; /* Real NTP time already took precedence */
+    if (current >= 1700000000UL && lora_time_tier_get() >= TIME_TIER_MESH) {
+        return; /* Real NTP or NTP-rooted P2P time already took precedence - never clobber it with a guess */
     }
 
     /* Add the 60 seconds we spent waiting for NTP */
@@ -47,7 +47,8 @@ void time_service_on_recovered_time(uint32_t recovered_utc) {
 
     /* Inform RP2040 of recovered estimated time */
     rp2040_send_sync_time(dummy_time, 0x02 /* TIME_FLAG_ESTIMATED */);
-    ESP_LOGW(TAG, "OFFLINE RECOVERY: Restored time from SD LittleFS: %lu (+60s -> %lu)", 
+    lora_time_mark_estimated();   /* ESTIMATED tier: used locally, never propagated to peers (WC2) */
+    ESP_LOGW(TAG, "OFFLINE RECOVERY: Restored time from SD LittleFS: %lu (+60s -> %lu)",
              (unsigned long)recovered_utc, (unsigned long)dummy_time);
 }
 
@@ -75,6 +76,7 @@ static void time_sync_notification_cb(struct timeval *tv) {
     localtime_r(&now, &timeinfo);
 
     s_time_synced_via_ntp = true;
+    lora_time_mark_ntp((uint32_t)now);   /* tier NTP, hop 0, ntp_ref = this sync time (origin) */
     ESP_LOGI(TAG, "NTP Time Sync SUCCESS! Current local time: %04d-%02d-%02d %02d:%02d:%02d",
              timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
              timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);

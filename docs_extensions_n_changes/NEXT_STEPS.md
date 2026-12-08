@@ -3,9 +3,13 @@
 Living document: status, running verifications, next feature and backlog. Update it at the end of a
 session; remove items once they are committed and verified.
 
-Last update: 2026-12-07. **rc6** (section 0f): touch/scroll fix (FT5x06 kept in Active scan) — **user-
-confirmed smooth/acceptable** — plus a `screenshot` + `goto` console tooling and a refreshed `assets/`
-screenshot set. **rc5** (section 0e): MQTT broker settings GUI (broker modal editing
+Last update: 2026-12-08. **Time provenance / quality in the P2P mesh** (section 0g): mesh time now carries
+a tier (NTP / MESH / ESTIMATED / NONE) + hop + NTP ref so a trustworthy clock propagates and an SD-fallback
+guess never does (worst cases 1 & 2), plus a reactive TIME offer that fixes a fresh node getting values but
+no time. Also: brightness learning now weights both bounding anchors by proximity, field-tuned brightness
+defaults + `display_get`/`display_set` tty tooling, de-rounded day-curve timer. **rc6** (section 0f):
+touch/scroll fix (FT5x06 kept in Active scan) — **user-confirmed smooth/acceptable** — plus a `screenshot` +
+`goto` console tooling and a refreshed `assets/` screenshot set. **rc5** (section 0e): MQTT broker settings GUI (broker modal editing
 `/config/mqtt.json`, write-back via UART 0x4A, LAN broker search via mDNS incl. HA-host fallback).
 **rc4**: bar_scale_mode persistence moved to `/gui/storage/prefs.json` + load-timing fix.
 **rc3** (section 0c): display brightness day-curve + learning + night-off
@@ -15,6 +19,44 @@ cycling, footer readout, SD-persisted default (FOC). **rc1** (section 0): chart-
 boot-log-noise fixes, flashed and baked on the listener. **Beta 2** (commit "feat: beta 2 ..."): the fixes of section 1 are verified, the
 detail page of section 3 is verified on the test unit, `interval_sec` (3.4) still needs its field test. The outdated upstream
 `TASKS.md` and the archived `docs_extensions_n_changes/old/` were removed (git history keeps them).
+
+---
+
+## 0g. P2P time provenance / quality of 2026-12-08 (UNCOMMITTED until field-tested)
+
+Found during the 3-device test: a fresh node received values via P2P but **no time**, even after minutes.
+Root cause (not the suspected duplicate-suppression — the piggyback UTC is applied before the dup check):
+with retransmit enabled, a master hands out time **only** via its own retransmit's piggybacked UTC, and the
+CLAIM slot is **not** time-weighted — so a timeless node can win the slot, retransmit with `UTC=0`, and the
+time-holder holds its retransmit back → its good time never airs; the standalone-TIME fallback only fires
+after ~1 h. CLAIM stays un-weighted on purpose (relaying the actual water level always has priority).
+
+Implemented (ESP32 only; `main/lora/lora_model.c`, `main/lora/lora_model.h`, `main/wifi/sntp_service.c`):
+* **Time tier** carried with every mesh time: `NONE` / `ESTIMATED` (SD-fallback guess) / `MESH` (adopted from
+  an NTP-rooted peer, with hop count) / `NTP` (own SNTP, fresh or free-running). Set on SNTP sync
+  (`lora_time_mark_ntp`), on SD recovery (`lora_time_mark_estimated`), on adoption.
+* **TIME frame (0x3) format change:** `UTC(4) · QUAL(1: tier<<6 | hop) · NTP_REF(4)` = 19 B (was 15). Old
+  builds size-reject it, but the **RETRANSMIT frame is unchanged**, so values keep flowing across a mixed
+  flash; only cross-version time-sync pauses. `NTP_REF` = origin's last real-NTP UTC (absolute → hop-safe
+  freshness compare).
+* **Adoption by provenance** (`time_should_adopt`): never adopt < MESH (so SD-fallback/none never
+  propagates → **worst case 2** holds); own fresh NTP (< 6 h) wins; stale NTP may switch to a fresher
+  `NTP_REF`; MESH prefers direct NTP, then fresher origin, then fewer hops. **Worst case 1** (one USV
+  survivor at NTP tier) leads the mesh automatically.
+* **Piggyback rule:** a node piggybacks its UTC on a retransmit only when tier ≥ MESH, else `UTC=0`. A valid
+  piggyback therefore means "NTP-rooted" and is adoptable without a provenance byte (only to upgrade a
+  NONE/ESTIMATED node; a later TIME frame refines hop/ref).
+* **Reactive TIME:** hearing a retransmit with `UTC=0` while holding tier ≥ MESH schedules a prompt jittered
+  standalone TIME (not the 1 h fallback); cancelled as soon as any valid mesh UTC is heard, so one holder
+  answers. This is the actual fix for the fresh-node case.
+* **NONE policy:** live values + alarm-threshold evaluation allowed, archiving never (RP2040 gate unchanged;
+  ESTIMATED still counts as a valid clock for archiving).
+
+Verified on the bench (single node): clean boot, SNTP sync, TIME broadcast now logs `tier 3, hop 0,
+ntp_ref …`. **TO FIELD-TEST (3 devices, needs RF):** WC1 = one NTP/USV node leads; WC2 = all SD-fallback →
+no cross-sync; fresh node now gets time within seconds via the reactive TIME; `NTP_REF`/age best-source
+selection when an NTP node's own clock is stale. Docs: OVERVIEW_DATAFLOW §3.2 (frame table + "Time
+provenance / quality"). Revert = this commit.
 
 ---
 

@@ -171,6 +171,52 @@ static volatile uint32_t s_pending_time_bcast_utc = 0;
  * Used to suppress a standalone TIME broadcast while the mesh already carries UTC (§3.2 stage 5). */
 static uint32_t s_last_mesh_utc_ms = 0;
 
+/* ── Time provenance / quality (see lora_model.h) ───────────────────────────
+ * s_time_synced_via_ntp (declared above) stays == (tier == NTP) for the SNTP-service helpers. */
+static lora_time_tier_t s_time_tier    = TIME_TIER_NONE;
+static uint8_t          s_time_hop     = 0xFF;  /* hops from the NTP origin; 0 = we are the origin */
+static uint32_t         s_time_ntp_ref = 0;     /* UTC at which the chain's origin last synced to NTP */
+/* A peer retransmitted with no time (UTC=0): if we hold adoptable time, offer a prompt standalone
+ * TIME at this monotonic-ms instead of waiting out the ~1 h fallback (fixes the fresh-node case). */
+static uint32_t         s_time_help_due_ms = 0;
+
+#define TIME_ADOPT_MARGIN_S   60u            /* only switch NTP origin if it is fresher by this much */
+#define TIME_NTP_RECENT_S     (6u * 3600u)   /* our own NTP counts as "fresh" for this long (n hours) */
+
+static void time_quality_set(lora_time_tier_t tier, uint8_t hop, uint32_t ntp_ref) {
+    s_time_tier = tier;
+    s_time_hop  = hop;
+    s_time_ntp_ref = ntp_ref;
+    s_time_synced_via_ntp = (tier == TIME_TIER_NTP);   /* keep the legacy flag coherent */
+}
+
+void lora_time_mark_ntp(uint32_t ntp_ref_utc)   { time_quality_set(TIME_TIER_NTP, 0, ntp_ref_utc); }
+void lora_time_mark_estimated(void)             { time_quality_set(TIME_TIER_ESTIMATED, 0xFF, 0); }
+lora_time_tier_t lora_time_tier_get(void)       { return s_time_tier; }
+
+/* Should we adopt an incoming standalone-TIME of this quality over our current time? */
+static bool time_should_adopt(lora_time_tier_t in_tier, uint8_t in_hop, uint32_t in_ntp_ref) {
+    if (in_tier < TIME_TIER_MESH) return false;         /* never adopt ESTIMATED/NONE (worst case 2) */
+    switch (s_time_tier) {
+        case TIME_TIER_NONE:
+        case TIME_TIER_ESTIMATED:
+            return true;                                /* anything rooted in NTP beats none/guess */
+        case TIME_TIER_MESH:
+            if (in_tier == TIME_TIER_NTP) return true;  /* a direct NTP source beats relayed */
+            if (in_ntp_ref > s_time_ntp_ref + TIME_ADOPT_MARGIN_S) return true;      /* fresher origin */
+            if (in_ntp_ref + TIME_ADOPT_MARGIN_S >= s_time_ntp_ref &&
+                (uint16_t)in_hop + 1u < (uint16_t)s_time_hop) return true;           /* same age, closer */
+            return false;
+        case TIME_TIER_NTP:
+            /* our own SNTP: keep it while recent; only a *fresher* NTP origin may override (user: age) */
+            if (in_tier != TIME_TIER_NTP) return false;
+            if ((uint32_t)time(NULL) - s_time_ntp_ref < TIME_NTP_RECENT_S) return false;
+            return (in_ntp_ref > s_time_ntp_ref + TIME_ADOPT_MARGIN_S);
+        default:
+            return false;
+    }
+}
+
 /* No driver TX timeout timer exists (TimerStart is not ported): a transmission that reports no
  * TxDone within this time is aborted (SF12 / 64 bytes need ~2.5 s on air). */
 #define LORA_TX_WATCHDOG_MS     8000
@@ -1957,7 +2003,10 @@ bool lora_model_enqueue_retransmit(uint32_t dev_addr, uint32_t fcnt32, uint8_t f
     lora_tx_frame_t *frame = &g_tx_queue[slot];
     memset(frame, 0, sizeof(lora_tx_frame_t));
 
-    uint32_t current_utc = (uint32_t)time(NULL);
+    /* Piggyback our UTC only if it is adoptable (tier >= MESH); an ESTIMATED/NONE node sends UTC=0 so
+     * peers never adopt a guess (worst case 2). A valid piggyback UTC thus always means "sender has
+     * NTP-rooted time", which is why the receiver may adopt it without a provenance byte. */
+    uint32_t current_utc = (s_time_tier >= TIME_TIER_MESH) ? (uint32_t)time(NULL) : 0;
     if (current_utc < 1700000000) current_utc = 0;
     else s_last_mesh_utc_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);  /* UTC on the mesh */
 
@@ -2136,25 +2185,32 @@ static void lora_model_restore_rx(void) {
 #define LORA_TIME_FALLBACK_MS   (3611UL * 1000UL)   /* odd period so two nodes do not lock step */
 #define LORA_TIME_SUPPRESS_MS   (3600UL * 1000UL)   /* skip TIME if the mesh carried UTC this recently */
 
-static size_t p2p_v2_build_time(uint8_t *out, uint16_t src, uint32_t utc, uint8_t src_flag) {
+/* TIME body @6: UTC(4) · QUAL(1: tier<<6 | hop[0..63]) · NTP_REF(4). ntp_ref = UTC of the chain
+ * origin's last real NTP sync (absolute → hop-independent freshness comparison on the receiver). */
+static size_t p2p_v2_build_time(uint8_t *out, uint16_t src, uint32_t utc,
+                                lora_time_tier_t tier, uint8_t hop, uint32_t ntp_ref) {
     out[0] = P2P_V2_MAGIC;
     out[1] = (uint8_t)((P2P_V2_VERSION << 4) | P2P_V2_T_TIME);
     uint16_t net = g_rf_cfg.mesh.network_id;
     memcpy(&out[2], &src, 2);
     memcpy(&out[4], &net, 2);
     memcpy(&out[6], &utc, 4);
-    out[10] = src_flag;
-    size_t body_end = 11;
+    out[10] = (uint8_t)(((uint8_t)tier << 6) | (hop > 63 ? 63 : hop));
+    memcpy(&out[11], &ntp_ref, 4);
+    size_t body_end = 15;
     uint8_t mac[4];
     if (!p2p_v2_mac(g_rf_cfg.mesh.aes_key, out, body_end, mac)) return 0;
     memcpy(&out[body_end], mac, 4);
-    return body_end + P2P_V2_MAC_LEN;   /* 15 bytes */
+    return body_end + P2P_V2_MAC_LEN;   /* 19 bytes */
 }
 
 /* Runs in the LoRa task only (TX queue owner). Jitter comes from the ESP32 RNG: Radio.Random()
  * would switch the SX1262 to STDBY_RC with all radio IRQs disabled until the next RX/TX setup. */
 static bool enqueue_time_broadcast(uint32_t utc_timestamp) {
     if (!g_rf_cfg.mesh.enabled || utc_timestamp < 1700000000) return false;
+    /* Only nodes with adoptable time (NTP or relayed-from-NTP) may announce time; an ESTIMATED
+     * (SD-fallback) or NONE node must never seed the mesh with a guess (worst case 2). */
+    if (s_time_tier < TIME_TIER_MESH) return false;
 
     int slot = -1;
     for (size_t i = 0; i < MAX_TX_QUEUE_SIZE; i++) {
@@ -2168,8 +2224,8 @@ static bool enqueue_time_broadcast(uint32_t utc_timestamp) {
     lora_tx_frame_t *frame = &g_tx_queue[slot];
     memset(frame, 0, sizeof(lora_tx_frame_t));
 
-    uint8_t src_flag = s_time_synced_via_ntp ? 0 : 1;   /* 0 = our own SNTP, 1 = relayed onward */
-    size_t len = p2p_v2_build_time(frame->raw_payload, p2p_node_id(), utc_timestamp, src_flag);
+    size_t len = p2p_v2_build_time(frame->raw_payload, p2p_node_id(), utc_timestamp,
+                                   s_time_tier, s_time_hop, s_time_ntp_ref);
     if (len == 0) return false;
 
     frame->payload_len = (uint8_t)len;
@@ -2180,8 +2236,9 @@ static bool enqueue_time_broadcast(uint32_t utc_timestamp) {
     frame->valid = true;
     s_last_mesh_utc_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
 
-    ESP_LOGI(TAG, "Enqueued P2P v2 TIME broadcast (UTC %lu, src %s)",
-             (unsigned long)utc_timestamp, src_flag ? "relayed" : "SNTP");
+    ESP_LOGI(TAG, "Enqueued P2P v2 TIME broadcast (UTC %lu, tier %u, hop %u, ntp_ref %lu)",
+             (unsigned long)utc_timestamp, (unsigned)s_time_tier, (unsigned)s_time_hop,
+             (unsigned long)s_time_ntp_ref);
     return true;
 }
 
@@ -2306,22 +2363,30 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
 
         /* TIME (type 0x3): UTC(4) · Src(1). Standalone time, decoupled from SNTP (§3.2 stage 5). */
         if (type == P2P_V2_T_TIME) {
-            if (size != P2P_V2_HDR_LEN + 5 + P2P_V2_MAC_LEN) {
+            /* v2 TIME body: UTC(4) · QUAL(1: tier<<6 | hop) · NTP_REF(4) = 9 bytes */
+            if (size != P2P_V2_HDR_LEN + 9 + P2P_V2_MAC_LEN) {
                 s_rfd.unknown++;
                 ESP_LOGW(TAG, "[P2P] TIME from node 0x%04X wrong size (%u)", src, size);
                 Radio.RxBoosted(0); return;
             }
-            uint32_t t_utc = 0;
+            uint32_t t_utc = 0, t_ntp_ref = 0;
             memcpy(&t_utc, &payload[6], 4);
-            uint8_t t_src = payload[10];
-            ESP_LOGI(TAG, "P2P v2 TIME from node 0x%04X: UTC %lu (src %s)",
-                     src, (unsigned long)t_utc, t_src ? "relayed" : "SNTP");
-            if (t_utc > 1700000000) {
+            uint8_t  t_qual = payload[10];
+            memcpy(&t_ntp_ref, &payload[11], 4);
+            lora_time_tier_t t_tier = (lora_time_tier_t)((t_qual >> 6) & 0x3);
+            uint8_t t_hop = t_qual & 0x3F;
+            ESP_LOGI(TAG, "P2P v2 TIME from node 0x%04X: UTC %lu (tier %u, hop %u, ntp_ref %lu)",
+                     src, (unsigned long)t_utc, (unsigned)t_tier, (unsigned)t_hop, (unsigned long)t_ntp_ref);
+            if (t_utc > 1700000000 && t_tier >= TIME_TIER_MESH) {
                 s_last_mesh_utc_ms = now_ms;
-                if (!s_time_synced_via_ntp) {
+                s_time_help_due_ms = 0;   /* a time-holder is on the mesh: no need to offer ours */
+                if (time_should_adopt(t_tier, t_hop, t_ntp_ref)) {
                     extern void time_service_apply_sync(uint32_t utc_sec, uint8_t flag);
                     time_service_apply_sync(t_utc, 0x01);
-                    ESP_LOGI(TAG, "RTC & RP2040 synced via P2P TIME: %lu", (unsigned long)t_utc);
+                    /* We are now one hop further from the origin; carry the origin's NTP ref onward. */
+                    time_quality_set(TIME_TIER_MESH, (uint8_t)(t_hop + 1), t_ntp_ref);
+                    ESP_LOGI(TAG, "RTC & RP2040 synced via P2P TIME: %lu (tier MESH, hop %u)",
+                             (unsigned long)t_utc, (unsigned)(t_hop + 1));
                 }
             }
             Radio.RxBoosted(0); return;
@@ -2426,14 +2491,27 @@ static void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) 
          * Done before the duplicate check, which may return early for a frame we decoded directly. */
         rtx_on_retransmit_received(rx_dev_addr, fcnt32);
 
-        /* Apply the piggybacked time before the duplicate check */
+        /* Apply the piggybacked time before the duplicate check (so a frame we also decoded directly
+         * still yields its UTC). A valid piggyback UTC implies the sender had NTP-rooted time (the
+         * send rule sends 0 otherwise), so it is adoptable without a provenance byte — but only to
+         * upgrade a node that has nothing adoptable yet (NONE/ESTIMATED); a standalone TIME (which
+         * carries tier/hop/ntp_ref) refines it afterwards. */
         if (remote_utc > 1700000000) {
             s_last_mesh_utc_ms = now_ms;   /* a RETRANSMIT carried UTC: suppresses a standalone TIME */
-            if (!s_time_synced_via_ntp) {
+            s_time_help_due_ms = 0;        /* a time-holder is relaying: no need to offer ours */
+            if (s_time_tier < TIME_TIER_MESH) {
                 extern void time_service_apply_sync(uint32_t utc_sec, uint8_t flag);
                 time_service_apply_sync(remote_utc, 0x01);
-                ESP_LOGI(TAG, "RTC & RP2040 synced via P2P Time: %lu", (unsigned long)remote_utc);
+                time_quality_set(TIME_TIER_MESH, 0xFE, 0);   /* unknown hop/ref: weakest MESH */
+                ESP_LOGI(TAG, "RTC & RP2040 synced via P2P retransmit UTC: %lu (tier MESH, hop unknown)",
+                         (unsigned long)remote_utc);
             }
+        } else if (s_time_tier >= TIME_TIER_MESH && s_time_help_due_ms == 0) {
+            /* A peer relayed values but carried no time (UTC=0): it has no adoptable clock. We hold
+             * one, so offer a prompt standalone TIME (jittered), instead of waiting out the ~1 h
+             * fallback. Cleared as soon as any valid UTC appears on the mesh. */
+            s_time_help_due_ms = now_ms + 300 + (esp_random() % 1200);
+            ESP_LOGI(TAG, "Peer 0x%04X relayed without time -> scheduling a TIME offer", src);
         }
 
         if (is_duplicate_frame(rx_dev_addr, fcnt16)) {
@@ -2941,6 +3019,17 @@ void lora_model_update(void) {
                     enqueue_neighbour_beacon(now_ms + 200 + (esp_random() % 800));
                 }
                 s_next_neigh_bcast_ms = now_ms + LORA_NEIGH_BCAST_PERIOD_MS + (esp_random() % LORA_NEIGH_BCAST_JITTER_MS);
+            }
+        }
+
+        /* Reactive TIME offer: a peer relayed values without a clock (UTC=0) and we hold adoptable
+         * time -> send a standalone TIME now (jittered), instead of waiting out the ~1 h fallback.
+         * Cleared when any valid mesh UTC is heard, so only one holder actually transmits. */
+        if (g_rf_cfg.mesh.enabled && s_time_help_due_ms != 0 && now_ms >= s_time_help_due_ms) {
+            s_time_help_due_ms = 0;
+            uint32_t utc = (uint32_t)time(NULL);
+            if (utc >= 1700000000 && s_time_tier >= TIME_TIER_MESH) {
+                enqueue_time_broadcast(utc);
             }
         }
 

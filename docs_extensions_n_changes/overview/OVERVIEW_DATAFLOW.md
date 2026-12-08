@@ -152,7 +152,7 @@ sensor's LoRaWAN session keys (`nwk_skey` / `app_skey`), which live per device i
 |---|---|---|
 | `0x1` | RETRANSMIT | DevAddr(4) · FCnt32(4) · FPort(1) · TTL(1) · UTC(4) · FCntDown(4) · TlvLen(1) · TLV(TlvLen, **AES-CTR**) |
 | `0x2` | DL_ANNOUNCE | DevAddr(4) · Prio(1) · TtlSec(2) — "I intend a downlink to this sensor" |
-| `0x3` | TIME | UTC(4) · Src(1: 0 = SNTP, 1 = relayed) |
+| `0x3` | TIME | UTC(4) · QUAL(1: tier[7:6] · hop[5:0]) · NTP_REF(4) — 19 B total (was 15 B; size-rejects old builds) |
 | `0x4` | NEIGHBOUR | Count(1) · Count × { DevAddr(4) · Rssi(int8) · Snr(int8) } — sensors this node hears directly |
 | `0x5` | CLAIM | DevAddr(4) · FCnt32(4) · Slot(1) — retransmit-slot protocol (§3.3) |
 
@@ -171,6 +171,23 @@ sensor's LoRaWAN session keys (`nwk_skey` / `app_skey`), which live per device i
 * **TIME.** Decoupled from SNTP: a node schedules it into a free gap computed from the observed RX cycles of
   sensors and peers, skips it when a RETRANSMIT already carried UTC within the last hour, and uses an odd
   fallback period (≈ 3611 s) so two nodes do not lock step.
+* **Time provenance / quality (2026-12-08).** Every mesh time now carries a tier so a trustworthy clock
+  propagates while a guess never does: **NTP** (own SNTP, fresh or free-running since it this power cycle),
+  **MESH** (adopted from an NTP-rooted peer, `hop` counts the relays), **ESTIMATED** (SD-fallback guess),
+  **NONE**. `NTP_REF` is the UTC of the chain origin's last real NTP sync (absolute → hop-independent
+  freshness). A receiver adopts only tier ≥ MESH, and then only if strictly better: own fresh NTP (< 6 h)
+  always wins; an NTP node with a stale clock may switch to a peer with a newer `NTP_REF`; a MESH node
+  prefers a direct NTP source, then a fresher origin, then fewer hops. **ESTIMATED/NONE is never adopted and
+  never announced** — so after a full blackout where every node loads its own SD-fallback (worst case 2) no
+  node syncs any other (each keeps its own best guess), while one node that kept real time on a 5 V USV
+  (worst case 1) leads the whole mesh. The RETRANSMIT piggyback carries no tier byte: a node piggybacks its
+  UTC **only** when its tier ≥ MESH, so a valid piggyback always means "NTP-rooted" and a receiver with
+  nothing adoptable yet (NONE/ESTIMATED) may take it. **Reactive TIME:** a node holding adoptable time that
+  hears a RETRANSMIT with `UTC=0` (a peer relayed values but has no clock — e.g. a fresh node that decoded
+  the sensor directly and won the retransmit slot) sends a prompt standalone TIME (jittered), instead of
+  waiting out the ~1 h fallback; it is cancelled the moment any valid mesh UTC is heard, so only one holder
+  transmits. A node with **NONE** may still show live values and evaluate alarm thresholds, but must never
+  archive.
 * **NEIGHBOUR.** Lets every node learn, per (sensor, node), the RSSI/SNR at which that node hears the sensor
   — the neighbour table (rename `lora_p2p_peer_t`). Receiving a sensor does not prove it hears us, so this
   plus the ACK of confirmed downlinks tells which node is best placed to reach a given sensor. Archive it
@@ -246,12 +263,13 @@ tables, two concerns:
   2.5 s we send anyway. TTL re-propagation stays a direct enqueue (TTL-bounded, dup-checked; routing it
   through CLAIM would cancel itself on its own trigger). This targets the measured collision cause
   (two masters retransmitting the same uplink).
-* **(5) TIME decoupled from SNTP (type 0x3).** TIME is now v2 (`UTC(4) · Src(1: 0 = SNTP, 1 = relayed)`;
-  the old v1 8-byte frame is gone). An odd-period fallback scheduler (≈ 3611 s + jitter) broadcasts it
-  only when no UTC has travelled the mesh within the last hour (`s_last_mesh_utc_ms`, refreshed by every
-  retransmit that carries UTC and every received RETRANSMIT/TIME). In normal operation the 300 s
-  retransmits keep it fresh, so a standalone TIME almost never fires. RX applies the UTC like the
-  piggybacked one (unless this node has its own SNTP).
+* **(5) TIME decoupled from SNTP (type 0x3).** TIME is v2 (the old v1 8-byte frame is gone). An
+  odd-period fallback scheduler (≈ 3611 s + jitter) broadcasts it only when no UTC has travelled the mesh
+  within the last hour (`s_last_mesh_utc_ms`, refreshed by every retransmit that carries UTC and every
+  received RETRANSMIT/TIME). In normal operation the 300 s retransmits keep it fresh, so a standalone TIME
+  almost never fires. Since 2026-12-08 the frame carries a quality tier + hop + `NTP_REF`, RX adopts by
+  provenance (not just "no own SNTP"), ESTIMATED/NONE is never adopted or announced, and a time-holder
+  reacts to a `UTC=0` retransmit with a prompt TIME offer — see **Time provenance / quality** in §3.2.
 * **Console / test hooks:** `lora_p2p_announce <src> <devaddr> <prio> <ttl>`, `lora_p2p_claim <src>
   <devaddr> <fcnt32> [slot]`, each `[corruptmac]`; both inject real-key v2 frames into the RX path.
 
