@@ -584,6 +584,13 @@ coupled ranges; battery page unchanged incl. cursor.
 
 ## 4. Backlog
 
+* **README.md rewrite (open work package, agreed 2026-12-08).** The current README is stale. Rewrite it
+  around this project's purpose and features: LoRaWAN sensors + LoRa P2P mesh (master/listener,
+  retransmit, piggybacked UTC), tank/level monitoring, onboard I2C sensors, SD archive, MQTT + Home
+  Assistant discovery; configuration via `/config` + `/decoder` + `/devices` JSON on SD (decoder =
+  hardware abstraction, device = one installation); and the successful real-world implementation with a
+  Milesight EM500-SWL. Use the `assets/` screenshots (cistern_view, settings_1/2, display_settings,
+  lora_diagnostics, alarms, alarm_settings, sd_management, level_detail) as the visual tour. Push after.
 * ESP32 boot: `E (1780) uart: uart_write_bytes(1472): uart driver error` at every boot (seen since 2026-11-29 at least), a UART write before the driver is installed; harmless so far, find the caller.
 
 * Optional beta git tag once section 1 is verified.
