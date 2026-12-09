@@ -136,6 +136,21 @@ typedef struct {
 void data_storage_set_time_valid(bool valid, uint8_t flags = TIME_FLAG_ACCURATE);
 bool data_storage_is_time_valid(void);
 uint8_t data_storage_get_time_flags(void);
+
+/**
+ * @brief True only when the current time is trustworthy (TIME_FLAG_ACCURATE = NTP or MESH-rooted),
+ *        not an SD-recovered estimate. While this is false, new samples are buffered in RAM and the
+ *        archive is never written (see CISTERN_BUFFER_ON_UNTRUSTED_TIME).
+ */
+bool data_storage_time_is_trusted(void);
+
+/**
+ * @brief Arm the retro-fill after the time became trustworthy (ESTIMATED -> ACCURATE edge).
+ *        Shifts every buffered estimated-origin record by offset_sec (= real_utc - estimated_utc),
+ *        clears their retro-fill marker so the normal paced pending drain writes them back-dated and
+ *        chronologically (oldest-first) ahead of any live record. offset_sec may be 0 (just release).
+ */
+void data_storage_retrofill_arm(int64_t offset_sec);
 /** Save and read persistent timestamp on LittleFS Partition 2 */
 void data_storage_save_time(uint32_t timestamp);
 uint32_t data_storage_get_saved_time(void);

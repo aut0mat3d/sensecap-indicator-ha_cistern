@@ -188,6 +188,20 @@ sensor's LoRaWAN session keys (`nwk_skey` / `app_skey`), which live per device i
   waiting out the ~1 h fallback; it is cancelled the moment any valid mesh UTC is heard, so only one holder
   transmits. A node with **NONE** may still show live values and evaluate alarm thresholds, but must never
   archive.
+* **Archive integrity under unreliable time (2026-12-09).** The RP2040 only writes the archive while time
+  is **trustworthy** (`TIME_FLAG_ACCURATE`, i.e. NTP or MESH; `data_storage_time_is_trusted()`). While time
+  is only an SD-recovered **estimate** (`TIME_FLAG_ESTIMATED`), live samples keep flowing into the RAM
+  bucket accumulator but each completed bucket is **buffered in the existing pending ring** (marked with a
+  retro-fill bit in the record's `level` byte) instead of being written — so a drifting estimate never
+  pollutes the archive. On the ESTIMATED→trusted edge (detected in the `0x3A` handler before the clock
+  jumps) `data_storage_retrofill_arm(offset)` shifts every buffered record's ts by `real − estimated` and
+  releases it; the normal paced pending drain (≤ 32/tick) then back-dates it into the archive oldest-first,
+  ahead of live writes, preserving the monotonic-ts invariant `arc_scan_range` relies on. Hourly/daily
+  aggregation is likewise gated on trusted time, so no aggregate is produced for the estimated window
+  (raw is complete after retro-fill; a long estimated window may leave an hour/day aggregate gap). The RAM
+  buffer holds ~8 h for 10 channels and is lost on a reboot that happens before resync. The feature is
+  compile-switchable: `CISTERN_BUFFER_ON_UNTRUSTED_TIME` (default 1; 0 = legacy, estimated archives directly).
+  The 61 s re-push flag now follows `tier ≥ MESH` (not own-NTP only), so a MESH node keeps archiving.
 * **NEIGHBOUR.** Lets every node learn, per (sensor, node), the RSSI/SNR at which that node hears the sensor
   — the neighbour table (rename `lora_p2p_peer_t`). Receiving a sensor does not prove it hears us, so this
   plus the ACK of confirmed downlinks tells which node is best placed to reach a given sensor. Archive it

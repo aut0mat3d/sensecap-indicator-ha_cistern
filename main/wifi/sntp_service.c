@@ -65,7 +65,10 @@ static void grace_period_timeout_cb(void *arg) {
 static void sync_61s_timer_cb(void *arg) {
     time_t now = time(NULL);
     if (now >= 1700000000UL) {
-        uint8_t flag = s_time_synced_via_ntp ? 0x01 : 0x02;
+        /* 0x01 (ACCURATE) whenever the time is trustworthy (own NTP or MESH-rooted, tier >= MESH),
+         * 0x02 (ESTIMATED) only for an SD-recovered guess. Keying on s_time_synced_via_ntp alone would
+         * wrongly demote a MESH node to ESTIMATED after 61 s and make the RP2040 buffer instead of archive. */
+        uint8_t flag = (lora_time_tier_get() >= TIME_TIER_MESH) ? 0x01 : 0x02;
         rp2040_send_sync_time((uint32_t)now, flag);
     }
 }

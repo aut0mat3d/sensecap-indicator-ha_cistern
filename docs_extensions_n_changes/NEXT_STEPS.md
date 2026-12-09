@@ -3,7 +3,11 @@
 Living document: status, running verifications, next feature and backlog. Update it at the end of a
 session; remove items once they are committed and verified.
 
-Last update: 2026-12-08. **Time provenance / quality in the P2P mesh** (section 0g): mesh time now carries
+Last update: 2026-12-09. **Archive integrity under unreliable time** (section 0h): a node on estimated time
+now buffers live samples in the pending RAM ring instead of archiving a drifting timestamp, and retro-fills
+the archive (offset-corrected, paced) once trustworthy time arrives; the history graph dims to 50 % meanwhile.
+Built clean and **field-verified** (buffer → MESH adoption from master → `+632 s` retro-fill of 7 records →
+monotonic seam, display un-greyed). Still UNCOMMITTED. **Time provenance / quality in the P2P mesh** (section 0g): mesh time now carries
 a tier (NTP / MESH / ESTIMATED / NONE) + hop + NTP ref so a trustworthy clock propagates and an SD-fallback
 guess never does (worst cases 1 & 2), plus a reactive TIME offer that fixes a fresh node getting values but
 no time. Also: brightness learning now weights both bounding anchors by proximity, field-tuned brightness
@@ -19,6 +23,55 @@ cycling, footer readout, SD-persisted default (FOC). **rc1** (section 0): chart-
 boot-log-noise fixes, flashed and baked on the listener. **Beta 2** (commit "feat: beta 2 ..."): the fixes of section 1 are verified, the
 detail page of section 3 is verified on the test unit, `interval_sec` (3.4) still needs its field test. The outdated upstream
 `TASKS.md` and the archived `docs_extensions_n_changes/old/` were removed (git history keeps them).
+
+---
+
+## 0h. Archive integrity under unreliable time — buffer + retro-fill (2026-12-09, UNCOMMITTED, built, FIELD-VERIFIED)
+
+Follow-up to §0g, found by verifying node 0xA140 in SD-fallback (no AP, no peers): a node on estimated time
+wrote fresh samples **into the archive with the drifting estimated timestamp** (`Flush SUCCESS` at 08:56:10).
+The RP2040 write gate `data_storage_is_time_valid()` accepted any time ≥ sentinel; the 0x01/0x02 flag gated
+nothing. User decision: while there is no trustworthy time, buffer live values and retro-fill the archive once
+real time arrives; dim the whole history graph meanwhile.
+
+Implemented:
+* **RP2040** (`rp2040/src/data_storage.cpp`/`.hpp`, `rp2040/src/main.cpp`):
+  * `g_time_trusted` / `data_storage_time_is_trusted()` = `TIME_FLAG_ACCURATE` (NTP/MESH), set in
+    `data_storage_set_time_valid()`.
+  * `archive_write()` buffers into the **existing** `g_pending` ring when not trusted, marking the record
+    with `PENDING_FLAG_RETROFILL` (high bit of the `level` byte → **zero extra RAM**); `flush_pending()`
+    defers marked records until trusted; aggregation gated on `archive_writes_allowed()`.
+  * Resync hook in the `0x3A` handler: captures `offset = real − estimated` **before** `settimeofday`, calls
+    `data_storage_retrofill_arm(offset)` which shifts each buffered ts and clears the bit; the normal paced
+    drain (≤ 32/tick) then back-dates them oldest-first ahead of live writes (keeps `arc_scan_range`
+    monotonic-ts invariant).
+  * Feature switch `CISTERN_BUFFER_ON_UNTRUSTED_TIME` (default 1; 0 = legacy).
+* **ESP32**: `sync_61s_timer_cb` flag now `tier ≥ MESH ? 0x01 : 0x02` (`main/wifi/sntp_service.c`) — a MESH node
+  no longer demotes to ESTIMATED after 61 s. `horiz_bargraph.dim_history` (whole graph → 50 %) driven by
+  `lora_time_tier_get() < TIME_TIER_MESH` in `cistern_clock_timer_cb`; footer clock prefixed `~` when estimated.
+
+Built clean: `pio run` (RAM 62.1 %, unchanged) + `idf.py build`.
+
+Known limits / to confirm in the field test:
+* RAM buffer (~8 h / 10 ch, FIFO-drop oldest) is **lost on a reboot before resync** (trade-off vs. the old
+  reboot-safe-but-drifted flash records — user chose RAM buffering).
+* A long estimated window may leave an **hour/day aggregate gap** (raw is complete after retro-fill).
+* A node that **never** reaches NTP/MESH never archives (in a real mesh it adopts MESH time, so unaffected).
+
+Field-verified 2026-12-09 (father's keyholder node on USB, master 0xA534 at the window):
+* Isolated SD-fallback phase: recovery → ESTIMATED, no TIME propagation, display grey (`dim_history`),
+  `battery_soc` holds **buffered** (7 pending), `Flush SUCCESS` = 0 — archive untouched. (Direct sensor RX
+  was marginal that session — drizzle: 2 preambles at the 5-min cadence, 1 hdr ok, 0 rx done — an RF/range
+  issue, not firmware.)
+* On powering the master: `P2P v2 TIME from 0xA534 (tier 3, hop 0)` → adopted **MESH hop 1, flag 0x01**;
+  `Retro-fill armed: corrected 7 record(s) by +632 s` → `Flushed 7 queued records (0 left, 0 dropped)`;
+  display un-greyed (all bars blue); subsequent syncs stay `(Accurate)`.
+* Monotonicity (arc_dump battery_soc raw): strictly increasing across the seam (…`1796806800` 10:00:00 →
+  `1796807732` 10:15:32), no duplicates/out-of-order, the dark period left as a real gap. **Minor cosmetic
+  note:** back-dated ts are off the clean 5-min grid by `offset mod interval` (here +32 s) — harmless for raw
+  storage, hour aggregation and chart bins; a grid-snap was avoided to prevent collisions/reordering.
+* Not yet exercised: direct-RX archiving with the node's *own* MESH-synced (NTP-less) clock once reception
+  is good; a reboot *during* the estimated phase (RAM-buffer loss, by design); a long (> 8 h) estimated window.
 
 ---
 
@@ -49,8 +102,8 @@ Implemented (ESP32 only; `main/lora/lora_model.c`, `main/lora/lora_model.h`, `ma
 * **Reactive TIME:** hearing a retransmit with `UTC=0` while holding tier ≥ MESH schedules a prompt jittered
   standalone TIME (not the 1 h fallback); cancelled as soon as any valid mesh UTC is heard, so one holder
   answers. This is the actual fix for the fresh-node case.
-* **NONE policy:** live values + alarm-threshold evaluation allowed, archiving never (RP2040 gate unchanged;
-  ESTIMATED still counts as a valid clock for archiving).
+* **NONE policy:** live values + alarm-threshold evaluation allowed, archiving never. *(Superseded by §0h:
+  ESTIMATED now also does not archive directly — it buffers + retro-fills.)*
 
 Verified on the bench (single node): clean boot, SNTP sync, TIME broadcast now logs `tier 3, hop 0,
 ntp_ref …`. **TO FIELD-TEST (3 devices, needs RF):** WC1 = one NTP/USV node leads; WC2 = all SD-fallback →

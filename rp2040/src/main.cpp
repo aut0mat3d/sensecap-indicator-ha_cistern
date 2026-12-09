@@ -322,10 +322,21 @@ static void handle_packet(const uint8_t* buffer, size_t size)
                 uint8_t flags = buffer[5];
 
                 if (ts >= 1700000000UL) {
+                    /* Capture the ESTIMATED->trusted edge before the clock jumps: the offset between
+                     * the old estimated clock and the new real time is what back-dates the buffered
+                     * samples. old_now < sentinel means we never had an estimate (nothing buffered). */
+                    bool was_trusted = data_storage_time_is_trusted();
+                    int64_t old_now = (int64_t)time(NULL);
+
                     struct timeval tv = { .tv_sec = (time_t)ts, .tv_usec = 0 };
                     settimeofday(&tv, NULL);
                     data_storage_set_time_valid(true, flags);
                     data_storage_save_time(ts); // <--- Auf LittleFS sichern!
+
+                    if (!was_trusted && (flags & TIME_FLAG_ACCURATE) && old_now >= 1700000000LL) {
+                        /* Trustworthy time arrived after an estimated phase: retro-fill the buffer. */
+                        data_storage_retrofill_arm((int64_t)ts - old_now);
+                    }
 
                     LogSerial.printf("RP2040: Time synchronized & saved! UTC: %lu, Source: %s\r\n",
                                   (unsigned long)ts,

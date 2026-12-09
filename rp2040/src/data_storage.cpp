@@ -22,8 +22,17 @@
 #include <math.h>
 #include <sys/time.h>
 
+/* Feature switch (default ON): while the time is only an SD-recovered estimate (not NTP/MESH-rooted),
+ * buffer live samples in RAM and retro-fill the archive once trustworthy time arrives, instead of
+ * writing drifted timestamps straight into the archive. Set to 0 to restore the legacy behavior
+ * (estimated time archives directly) for a clean field rollback. */
+#ifndef CISTERN_BUFFER_ON_UNTRUSTED_TIME
+#define CISTERN_BUFFER_ON_UNTRUSTED_TIME 1
+#endif
+
 static bool g_time_valid = false;
 static uint8_t g_time_flags = 0;
+static bool g_time_trusted = false;   /* TIME_FLAG_ACCURATE (NTP/MESH), not an SD-recovered estimate */
 
 // ============================================================================
 // Static State
@@ -116,14 +125,29 @@ static uint32_t sanitize_roundtrip_interval(uint32_t raw_interval, const char* c
 void data_storage_set_time_valid(bool valid, uint8_t flags) {
     g_time_valid = valid;
     g_time_flags = flags;
+    g_time_trusted = valid && (flags & TIME_FLAG_ACCURATE);
 }
 
 bool data_storage_is_time_valid(void) {
     return g_time_valid && ((uint32_t)time(NULL) >= 1700000000UL);
 }
 
+bool data_storage_time_is_trusted(void) {
+    return g_time_trusted && ((uint32_t)time(NULL) >= 1700000000UL);
+}
+
 uint8_t data_storage_get_time_flags(void) {
     return g_time_flags;
+}
+
+/* Whether records may be written to the archive right now. With the feature ON this requires
+ * trustworthy time; with it OFF any valid (incl. estimated) time is enough (legacy behavior). */
+static inline bool archive_writes_allowed(void) {
+#if CISTERN_BUFFER_ON_UNTRUSTED_TIME
+    return data_storage_time_is_trusted();
+#else
+    return data_storage_is_time_valid();
+#endif
 }
 
 // ============================================================================
@@ -137,6 +161,7 @@ void data_storage_init(SdFat32* sd) {
     memset(g_channels, 0, sizeof(g_channels));
     g_time_valid = false;
     g_time_flags = 0;
+    g_time_trusted = false;
     LogSerial.println("[STORAGE] Data Storage Engine initialized.");
 }
 
@@ -520,9 +545,15 @@ bool data_storage_register_channel(const data_channel_config_t* config) {
 #define PENDING_CAPACITY 1024
 #define PENDING_FLUSH_PER_TICK 32
 
+/* The low bits of pending_record_t.level hold the arc_level_t (0..2); the high bit marks a record
+ * buffered while time was only estimated, whose ts must be offset-corrected (retrofill_arm) before it
+ * may be drained. This reuses the existing ring with zero extra RAM. */
+#define PENDING_LEVEL_MASK   0x7F
+#define PENDING_FLAG_RETROFILL 0x80
+
 typedef struct __attribute__((packed)) {
     uint32_t channel_hash;                   /* channel_key_hash() of the owning channel */
-    uint8_t  level;                          /* arc_level_t */
+    uint8_t  level;                          /* arc_level_t | optional PENDING_FLAG_RETROFILL */
     uint8_t  data[sizeof(arc_agg_record_t)]; /* arc_raw_record_t or arc_agg_record_t */
 } pending_record_t;
 
@@ -538,7 +569,7 @@ static data_channel_t* find_channel_by_hash(uint32_t hash) {
     return nullptr;
 }
 
-static void pending_push(uint32_t channel_hash, arc_level_t level, const void* record) {
+static void pending_push(uint32_t channel_hash, arc_level_t level, const void* record, bool needs_ts_fix) {
     if (g_pending_count >= PENDING_CAPACITY) {
         g_pending_head = (g_pending_head + 1) % PENDING_CAPACITY;
         g_pending_count--;
@@ -546,7 +577,7 @@ static void pending_push(uint32_t channel_hash, arc_level_t level, const void* r
     }
     pending_record_t* p = &g_pending[(g_pending_head + g_pending_count) % PENDING_CAPACITY];
     p->channel_hash = channel_hash;
-    p->level = (uint8_t)level;
+    p->level = (uint8_t)level | (needs_ts_fix ? PENDING_FLAG_RETROFILL : 0);
     memcpy(p->data, record, arc_record_size(level));
     g_pending_count++;
 }
@@ -557,9 +588,16 @@ size_t data_storage_flush_pending(size_t max_records) {
     size_t written = 0;
     while (g_pending_count > 0 && (max_records == 0 || written < max_records)) {
         pending_record_t* p = &g_pending[g_pending_head];
+        /* Estimated-origin records must not be written before their ts has been offset-corrected on
+         * resync (retrofill_arm clears the marker). They sit behind any trusted/card-busy records, so
+         * stopping here preserves chronological order and defers them until trust returns. */
+        if ((p->level & PENDING_FLAG_RETROFILL) && !data_storage_time_is_trusted()) {
+            break;
+        }
+        arc_level_t lvl = (arc_level_t)(p->level & PENDING_LEVEL_MASK);
         data_channel_t* ch = find_channel_by_hash(p->channel_hash);
         /* Records of channels removed by a config change are dropped */
-        if (ch && !arc_append(&ch->arc, (arc_level_t)p->level, p->data)) {
+        if (ch && !arc_append(&ch->arc, lvl, p->data)) {
             break; /* Write failed: keep the record for the next attempt */
         }
         g_pending_head = (g_pending_head + 1) % PENDING_CAPACITY;
@@ -575,16 +613,55 @@ size_t data_storage_flush_pending(size_t max_records) {
     return written;
 }
 
+void data_storage_retrofill_arm(int64_t offset_sec) {
+    /* Cheap in-RAM pass: shift every buffered estimated-origin record by the offset and clear its
+     * marker so the normal paced drain (process_buckets) can write it back-dated, oldest-first.
+     * ts is the first field of both arc_raw_record_t and arc_agg_record_t, so this is layout-agnostic. */
+    size_t idx = g_pending_head;
+    size_t fixed = 0;
+    for (size_t n = 0; n < g_pending_count; n++, idx = (idx + 1) % PENDING_CAPACITY) {
+        pending_record_t* p = &g_pending[idx];
+        if (!(p->level & PENDING_FLAG_RETROFILL)) continue;
+
+        uint32_t ts = 0;
+        memcpy(&ts, p->data, sizeof(ts));
+        int64_t corrected = (int64_t)ts + offset_sec;
+        if (corrected < 0) corrected = 0;
+        uint32_t cts = (uint32_t)corrected;
+        memcpy(p->data, &cts, sizeof(cts));
+
+        p->level &= PENDING_LEVEL_MASK;   /* released: drainable on the next tick */
+        fixed++;
+    }
+
+    if (fixed > 0) {
+        LogSerial.printf("[STORAGE] Retro-fill armed: corrected %u buffered record(s) by %+ld s\r\n",
+                         (unsigned)fixed, (long)offset_sec);
+    }
+}
+
 static bool archive_write(data_channel_t* channel, arc_level_t level, const void* record) {
+    const char* lvl_name = (level == ARC_LEVEL_RAW) ? "raw" : (level == ARC_LEVEL_HOUR) ? "hour" : "day";
+
+#if CISTERN_BUFFER_ON_UNTRUSTED_TIME
+    /* Only an SD-recovered estimate so far: never pollute the archive with a drifting timestamp.
+     * Buffer the record (retro-fill marker) so its ts can be offset-corrected once real time arrives. */
+    if (!data_storage_time_is_trusted()) {
+        pending_push(channel->key_hash, level, record, /*needs_ts_fix=*/true);
+        DBG_LFS_PRINTF("Buffered (time estimated): %s record of %s (%u pending)",
+                       lvl_name, channel->config.channel_key, (unsigned)g_pending_count);
+        return false;
+    }
+#endif
+
     /* Keep chronological order: while records are queued, new ones are queued behind them */
     if (g_pending_count == 0 && arc_append(&channel->arc, level, record)) {
         return true;
     }
 
-    pending_push(channel->key_hash, level, record);
+    pending_push(channel->key_hash, level, record, /*needs_ts_fix=*/false);
     DBG_LFS_PRINTF("LittleFS unavailable: queued %s record of %s (%u pending)",
-                   (level == ARC_LEVEL_RAW) ? "raw" : (level == ARC_LEVEL_HOUR) ? "hour" : "day",
-                   channel->config.channel_key, (unsigned)g_pending_count);
+                   lvl_name, channel->config.channel_key, (unsigned)g_pending_count);
     return false;
 }
 
@@ -922,7 +999,9 @@ static void aggregate_to_daily(data_channel_t* channel) {
 }
 
 void data_storage_aggregate_hourly(void) {
-    if (!data_storage_is_time_valid()) return;
+    /* While time is only estimated, raw samples are buffered (not in the archive) and no hourly
+     * aggregate is produced; the back-filled hours are aggregated by later cycles after resync. */
+    if (!archive_writes_allowed()) return;
 
     for (size_t i = 0; i < g_channel_count; i++) {
         if (g_channels[i].config.keep_entries[RET_HOURS] > 0) {
@@ -932,7 +1011,7 @@ void data_storage_aggregate_hourly(void) {
 }
 
 void data_storage_aggregate_daily(void) {
-    if (!data_storage_is_time_valid()) return;
+    if (!archive_writes_allowed()) return;
 
     for (size_t i = 0; i < g_channel_count; i++) {
         if (g_channels[i].config.keep_entries[RET_DAYS] > 0) {

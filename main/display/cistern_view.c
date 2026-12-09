@@ -298,17 +298,30 @@ static void cistern_clock_timer_cb(lv_timer_t *timer) {
         }
     }
 
-    /* 1. Update Footer Clock (Left Side: Date & Time) */
+    /* 1. Update Footer Clock (Left Side: Date & Time).
+     *    "Reliable" time = NTP or MESH-rooted (tier >= MESH); an SD-recovered estimate is not, and is
+     *    marked with a leading "~" (same convention as a stale live value). */
+    bool time_reliable = (lora_time_tier_get() >= TIME_TIER_MESH);
     if (now >= 1700000000UL) {
         struct tm tm_info;
         localtime_r(&now, &tm_info);
-        char date_buf[32];
-        snprintf(date_buf, sizeof(date_buf), "%02d.%02d.%04d  %02d:%02d:%02d",
+        char date_buf[40];
+        snprintf(date_buf, sizeof(date_buf), "%s%02d.%02d.%04d  %02d:%02d:%02d",
+                 time_reliable ? "" : "~ ",
                  tm_info.tm_mday, tm_info.tm_mon + 1, tm_info.tm_year + 1900,
                  tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec);
         gui_footer_set_left_text(date_buf);
     } else {
         gui_footer_set_left_text("Warte auf Zeitsync...");
+    }
+
+    /* 1a. No trustworthy time: dim the whole historical graph to 50% so the user sees the shown
+     *     values rest on an estimated clock. Re-render only on an actual transition. */
+    if (s_horiz_graph.dim_history != (!time_reliable)) {
+        s_horiz_graph.dim_history = !time_reliable;
+        if (s_horiz_graph.chart) {
+            lv_chart_refresh(s_horiz_graph.chart);
+        }
     }
 
     /* 1b. Footer right: keep the bar scale mode + band readout in sync with the live data */

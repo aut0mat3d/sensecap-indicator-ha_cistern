@@ -133,6 +133,7 @@ typedef struct {
     bool  is_estimated[HORIZ_BARGRAPH_MAX_POINTS];   ///< Quality flag: true if interpolated/fallback
     gui_alarm_level_t alarm_level[HORIZ_BARGRAPH_MAX_POINTS]; ///< Alarm level of the point (bar color)
     bool  has_data[HORIZ_BARGRAPH_MAX_POINTS];       ///< Presence flag: false if slot is an empty gap
+    bool  dim_history;                               ///< True while time is unreliable: whole graph at 50% opacity
     uint8_t data_count;                              ///< Current number of valid data slots
     float min_value;                                 ///< Minimum of the configured device range
     float max_value;                                 ///< Maximum of the configured device range

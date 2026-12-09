@@ -90,6 +90,11 @@ static void horiz_bargraph_draw_task_cb(lv_event_t *e) {
                 } else {
                     fill_dsc->opa = LV_OPA_COVER;
                 }
+
+                /* 3. No trustworthy time: dim the whole graph to 50% to signal "substitute values". */
+                if (graph->dim_history && fill_dsc->opa > LV_OPA_50) {
+                    fill_dsc->opa = LV_OPA_50;
+                }
             }
         }
     }
