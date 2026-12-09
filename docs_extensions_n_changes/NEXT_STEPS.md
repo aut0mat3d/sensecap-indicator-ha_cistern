@@ -7,13 +7,14 @@ Last update: 2026-12-09. **Release 1.0 prep** (section 0j): debug domains disabl
 (RP2040 `DEBUG_LORA`/`DEBUG_P2P`/`DEBUG_LITTLEFS`, ESP32 `DEBUG_LORA`/`DEBUG_UART`/`DEBUG_P2P`) plus the
 ESP32 `LOG_MEM_INFO` heap-log loop; boot banner version `v1.1.0` (Seeed stock) → `v1.0.0`. Both MCUs built,
 flashed and live-verified on the PC-connected unit (0 DBG / 0 MEM lines, banner `v1.0.0`); `click_deploy`
-bundle synced (md5-identical to build). To commit + push + tag `v1.0.0` after the soak.
+bundle synced (md5-identical to build). **Released as `v1.0.0`** (commit 3dd0d6b, annotated tag pushed to
+origin/main) after a clean 3 h soak; GitHub release published with both firmware assets.
 **SD-backed spill buffer** (section 0i): the estimated-time buffer now lives
 primarily in a LittleFS spill file (`/data/pending_spill.bin`) — reboot-safe, bounded only by keeping ≥60 %
 of the card free — so a node can buffer for weeks without a time source and retro-fill it all (paced,
 non-blocking) once time returns; discarded on boot (keep-only-final-session). Built clean (`pio run`) and
 **field-verified** (spill-to-disk past the RAM window, boot-discard, `Retro-fill armed +46 s` → paced drain
-→ `Spill fully drained`, `arc_dump` seam monotonic 16 rec, quality flags preserved). UNCOMMITTED. **Archive integrity under unreliable time** (section 0h): a node on
+→ `Spill fully drained`, `arc_dump` seam monotonic 16 rec, quality flags preserved). Committed 3dd0d6b (part of the `v1.0.0` release). **Archive integrity under unreliable time** (section 0h): a node on
 estimated time buffers instead of archiving a drifting timestamp and retro-fills on resync; history graph
 dims to 50 % meanwhile. Built clean and **field-verified** (buffer → MESH adoption → `+632 s`/`+65 s`
 retro-fill → monotonic seam, display un-greyed). Committed e8747c8. **Time provenance / quality in the P2P mesh** (section 0g): mesh time now carries
@@ -35,7 +36,7 @@ detail page of section 3 is verified on the test unit, `interval_sec` (3.4) stil
 
 ---
 
-## 0j. Release 1.0 preparation (2026-12-09, UNCOMMITTED)
+## 0j. Release 1.0 preparation (2026-12-09, released as `v1.0.0` — commit 3dd0d6b)
 
 Quieting the firmware to "status + important only" for the release build and fixing the stale version hint:
 
@@ -56,12 +57,14 @@ condition — the PC-connected unit's configured AP is unreachable; suppressing 
 WiFi diagnostics); the `main/sensor/sensor_model.c` per-sample log is already runtime-gated to `ESP_LOG_NONE`
 (`VIEW_LOG == 0`).
 
-Both MCUs built, flashed and live-verified (0 DBG, 0 MEM, banner `v1.0.0`), `click_deploy` synced. Commit +
-push + tag `v1.0.0` after the soak.
+Both MCUs built, flashed and live-verified (0 DBG, 0 MEM, banner `v1.0.0`), `click_deploy` synced.
+Committed, tagged `v1.0.0` and pushed (3dd0d6b) after a clean 3 h soak (64 baseline boots, 0 crash
+signatures, 0 unexpected reboots, time held NTP/LoRa-Accurate); GitHub release published with both
+firmware assets. `git describe` = clean `v1.0.0`, so HA `sw_version` reports exactly `v1.0.0`.
 
 ---
 
-## 0i. SD-backed spill buffer — reboot-safe, ~unbounded (2026-12-09, UNCOMMITTED, built, field-verified)
+## 0i. SD-backed spill buffer — reboot-safe, ~unbounded (2026-12-09, released as `v1.0.0` — commit 3dd0d6b, field-verified)
 
 Follow-up to §0h: the estimated-time buffer was the volatile 1024-record RAM ring (≈ 1.3–8.5 h depending on
 channel count, lost on every power cycle). Now, whenever LittleFS is mounted and time is untrusted, records
@@ -147,7 +150,7 @@ Field-verified 2026-12-09 (father's keyholder node on USB, master 0xA534 at the 
 
 ---
 
-## 0g. P2P time provenance / quality of 2026-12-08 (UNCOMMITTED until field-tested)
+## 0g. P2P time provenance / quality of 2026-12-08 (committed 726fe2d; partial field test — 3-node 2 h comms+NTP clean, worst-cases 1 & 2 and fresh-node still to run)
 
 Found during the 3-device test: a fresh node received values via P2P but **no time**, even after minutes.
 Root cause (not the suspected duplicate-suppression — the piggyback UTC is applied before the dup check):
@@ -572,8 +575,10 @@ the commissioning aid the user asked for), NEIGHBOUR (our own direct hearings un
 received NEIGHBOUR beacons). Beacon type 0x4 every ~5 min (+jitter); receivers merge + forward to the RP2040
 (`0x48`), which keeps a bounded RAM table and a capped snapshot `/data/neighbours.csv` (`mesh_neighbours.cpp`,
 reloaded at boot). Console: `lora_rx [known|unknown|neighbours]`; test injection `lora_p2p_neighbour <src>
-<devaddr:rssi:snr> … [corruptmac]`. Both firmwares build. **Not yet flashed / field-tested** — standalone
-test next (flash listener, `lora_p2p_neighbour` inject → `lora_rx neighbours`, confirm `0x48` → RP2040 snapshot).
+<devaddr:rssi:snr> … [corruptmac]`. **Standalone-tested (passed 2026-12-02):** `lora_p2p_neighbour` inject →
+entries merged → `lora_rx neighbours` → `0x48` → RP2040 `/data/neighbours.csv` snapshot persisted. Flashed
+as part of later stands (the code also ships in the `v1.0.0` release); a dedicated multi-node field check of
+the neighbour/observation tables has not been called out separately.
 Deferred to later stages: delegation ("please send for me", best RSSI/SNR node), which needs the ACK /
 expected-answer proof per node (the EM500 antenna pattern is unknown — receiving a sensor does not prove it
 hears us), and a per-observation time series instead of the current last-seen snapshot.
@@ -763,7 +768,7 @@ coupled ranges; battery page unchanged incl. cursor.
   Release 1.0 prep, §0j): rewritten around purpose + features (LoRaWAN without gateway, P2P mesh, tank
   monitoring, resilience under unreliable time, SD config, MQTT/HA), a visual tour using all nine `assets/`
   screenshots, the EM500-SWL real-world example, and the decoder-vs-device split; status → Release 1.0,
-  version table → `v1.0.0`. Push with the Release 1.0 commit.
+  version table → `v1.0.0`. Shipped with the Release 1.0 commit (3dd0d6b).
 * ESP32 boot: `E (1780) uart: uart_write_bytes(1472): uart driver error` at every boot (seen since 2026-11-29 at least), a UART write before the driver is installed; harmless so far, find the caller.
 
 * Optional beta git tag once section 1 is verified.
