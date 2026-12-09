@@ -140,6 +140,17 @@ int32_t littlefs_driver_read_at(const char* path, uint32_t offset, void* buf, si
 int32_t littlefs_driver_file_size(const char* path);
 
 /**
+ * @brief Total size of the LittleFS partition in bytes (block_count x block_size), or -1 if unmounted.
+ */
+int32_t littlefs_driver_total_bytes(void);
+
+/**
+ * @brief Currently free bytes on the LittleFS partition (live, via lfs_fs_size), or -1 if unmounted.
+ *        Note: lfs_fs_size can slightly over-count shared metadata, so this is a conservative lower bound.
+ */
+int32_t littlefs_driver_free_bytes(void);
+
+/**
  * @brief Directory entry callback for littlefs_driver_list_dir().
  * @return false to stop the iteration.
  */

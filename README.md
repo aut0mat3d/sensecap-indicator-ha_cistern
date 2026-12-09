@@ -1,24 +1,54 @@
 # SenseCAP Indicator — Cistern & Sensor Firmware
 
 Firmware for the dual-MCU [Seeed Studio SenseCAP Indicator D1](https://www.seeedstudio.com/SenseCAP-Indicator-D1-p-5643.html)
-that turns it into a self-contained, unattended monitoring display for tanks and sensors:
-LoRaWAN sensors are decrypted on the device, values are decoded by SD-card-defined decoders,
-archived on the SD card with a data quality model, shown as live values and history charts,
-and checked against alarm thresholds with buzzer and alarm journal.
+that turns it into a self-contained, unattended monitoring display for tanks and sensors. LoRaWAN sensors
+are received and decrypted **on the device** (no gateway, no cloud), decoded by SD-card-defined decoders,
+archived on the SD card with a data-quality model, shown as live values and history charts, and checked
+against alarm thresholds with a buzzer and an alarm journal. Selected values are published to
+Home Assistant over MQTT with auto-discovery.
 
-**Status:** early beta — in field test on real hardware.
+It runs without a network and without a real-time clock: time comes from SNTP, from the LoRa P2P mesh, or
+from the last time saved on the card — and the archive stays trustworthy even while time is only an estimate
+(see [Resilience](#resilience-no-gateway-no-clock-no-problem)).
+
+**Status: Release 1.0** — running on real hardware; a 3-device P2P mesh and a Milesight EM500-SWL cistern
+sensor in continuous field use.
 
 Origin: forked from [Love4yzp/sensecap-indicator-ha](https://github.com/Love4yzp/sensecap-indicator-ha)
-(Seeed's Home Assistant MQTT panel, v1.1.0). Little of that firmware remains; its fixed-topic MQTT
-client was replaced by a publisher with Home Assistant discovery (see [Home Assistant / MQTT](#home-assistant--mqtt)).
+(Seeed's Home Assistant MQTT panel, v1.1.0). Little of that firmware remains; its fixed-topic MQTT client
+was replaced by a publisher with Home Assistant discovery (see [Home Assistant / MQTT](#home-assistant--mqtt)).
+
+---
+
+## The display
+
+The start page shows one tank at a glance: a live level gauge with its limits, a telemetry panel (depth,
+volume, rate of change, flow, last reception), and a multi-zone history bar graph that compresses 7 days,
+24 hours and the last hour into one strip. *(The built-in UI is English and German; the screenshots are from
+a German install — "Hochbehälter" = elevated water tank.)*
+
+![Start page — live level gauge, telemetry and 7 d / 24 h / 1 h history](assets/cistern_view.png)
+
+| | |
+|---|---|
+| ![Detail trends](assets/level_detail.png) | **Detail page** — tap a value for long-term line-chart trends (24 h / 7 days / 31 days), here flow and depth together, with min/max markers and the window extremes. |
+| ![LoRa diagnostics](assets/lora_diagnostics.png) | **LoRa diagnostics** — live RF signal quality (RSSI, SNR, noise floor), decoded telemetry per device, frame intervals and per-device reception, with the radio setup. |
+| ![Alarm journal](assets/alarms.png) | **Alarms** — the alarm journal: active and past alarms with timestamps, mute and acknowledge. |
+| ![Alarm thresholds](assets/alarm_settings.png) | **Alarm settings** — per-key thresholds (percent or absolute, with direction, hysteresis and damping), edited on the device and written back to the device JSON. |
+| ![Settings](assets/settings_1.png) | **Settings** — Wi-Fi, LoRa, display, SD management and the device/alarm list, all built in. |
+| ![More settings](assets/settings_2.png) | **Settings (cont.)** — the second settings page. |
+| ![Display settings](assets/display_settings.png) | **Display settings** — brightness day-curve, learning, night-off window and the perceptual gamma slider. |
+| ![SD management](assets/sd_management.png) | **SD management** — format the card (FAT32 + LittleFS), expose it to a PC as USB mass storage, reload the configuration. |
 
 ---
 
 ## Table of Contents
 
+- [Real-world example: a cistern with an EM500-SWL](#real-world-example-a-cistern-with-an-em500-swl)
 - [Features](#features)
+- [Resilience: no gateway, no clock, no problem](#resilience-no-gateway-no-clock-no-problem)
 - [Architecture](#architecture)
-- [SD card](#sd-card)
+- [SD card and configuration](#sd-card-and-configuration)
 - [Build & Flash](#build--flash)
 - [Toolchain versions](#toolchain-versions)
 - [Display: critical settings and the local esp_lcd patch](#display-critical-settings-and-the-local-esp_lcd-patch)
@@ -30,25 +60,71 @@ client was replaced by a publisher with Home Assistant discovery (see [Home Assi
 
 ---
 
+## Real-world example: a cistern with an EM500-SWL
+
+The system is in continuous use monitoring an elevated water tank with a
+[Milesight EM500-SWL](https://www.milesight.com/iot/product/lorawan-sensor/em500-swl) submersible level
+sensor (LoRaWAN, 868 MHz):
+
+* The EM500-SWL sends encrypted depth uplinks. The **master** SenseCAP holds the sensor's session keys,
+  verifies the MIC and decrypts the frame — no LoRaWAN gateway and no network server are involved.
+* A per-device **virtual decoder** turns the raw depth into tank volume (tank geometry from the device JSON),
+  rate of change (cm/h) and flow (m³/h).
+* Depth, volume and flow are archived on the SD card and drawn as the live gauge, the history bar graph and
+  the detail trend page shown above.
+* The master **retransmits** the decrypted frame over a LoRa P2P mesh (AES-CTR, with the current UTC
+  piggybacked) so **listener** SenseCAPs with no keys show the same data and stay time-synced.
+* Depth, volume, flow, the alarm state and the reception quality are published to Home Assistant.
+
+Everything specific to this installation — keys, tank geometry, offsets, thresholds, archive channels,
+display layout — lives in one `devices/*.json` on the SD card. The EM500-SWL *decoder* (payload layout) is a
+separate, reusable `decoder/*.json`.
+
+---
+
 ## Features
 
-- [x] **LoRaWAN reception without gateway**: the SX1262 receives sensor uplinks, the master node decrypts them with the sensor's session keys (MIC check + AES)
-- [x] **LoRa P2P mesh**: master retransmits decrypted frames (AES-CTR, piggybacked UTC) to listener displays; P2P time broadcast and claim frames
-- [x] **SD-card-driven configuration**: decoders (hardware abstraction per sensor model) and devices (one measuring installation each) as JSON, hot reload on card change
-- [x] **Decoding on the RP2040**: IPSO-TLV / packed binary mappings, offsets, limits, per-device virtual decoders (tank volume for rectangle / cylinders / frustum / LUT, flow rate, dew point, …)
+- [x] **LoRaWAN reception without a gateway**: the SX1262 receives sensor uplinks; the master node decrypts them with the sensor's session keys (MIC check + AES)
+- [x] **LoRa P2P mesh**: the master retransmits decrypted frames (AES-CTR, piggybacked UTC) to listener displays; P2P time broadcast, time-quality tiers and claim frames
+- [x] **SD-card-driven configuration**: decoders (hardware abstraction per sensor model) and devices (one measuring installation each) as JSON, hot-reloaded on card change
+- [x] **Decoding on the RP2040**: IPSO-TLV / packed-binary mappings, offsets, limits, per-device virtual decoders (tank volume for rectangle / cylinders / frustum / LUT, flow rate, dew point, …)
 - [x] **Archive** on a LittleFS partition of the SD card: append-only binary segments per device / key / level (raw grid, hourly, daily), retention per level, RAM queue while the card is missing, cold-start restore
-- [x] **Data quality model**: hold values within the expected interval, limited substitute values, coverage-based hourly/daily aggregates (solid / degraded / gap)
-- [x] **Charts**: multi-zone history bar graph (7 days / 24 h / 55 min + live), serialized chart queries
-- [x] **Battery indicator and detail page**: battery icon in the header bound to a device key, tap opens a long-term trend page (24 h / 7 days / 31 days)
+- [x] **Data-quality model**: hold values within the expected interval, limited substitute values, coverage-based hourly/daily aggregates (solid / degraded / gap)
+- [x] **Trustworthy archive under unreliable time**: on estimated (SD-recovered) time, samples are buffered — reboot-safe, on an SD spill file — and back-dated into the archive once real time returns, so a drifting clock never pollutes history
+- [x] **Charts**: multi-zone history bar graph (7 days / 24 h / 55 min + live), long-term detail trends (24 h / 7 d / 31 d), serialized chart queries
 - [x] **Alarms**: percent or absolute thresholds with direction, hysteresis and damping, editable on the device and written back to the device JSON; buzzer patterns, mute, acknowledge, persistent alarm journal
 - [x] **Onboard sensors**: SCD41 (CO₂), SGP40 (VOC), SHT41 / AHT20, ambient light
-- [x] **Offline time**: SNTP, P2P time, or last known time from the SD card; no time-dependent work before the time is valid
-- [x] **Robust MCU link**: paced, chunked and acknowledged UART protocol (see [OVERVIEW_DATAFLOW.md §5a](docs_extensions_n_changes/overview/OVERVIEW_DATAFLOW.md))
+- [x] **Offline time**: SNTP, P2P mesh time, or the last known time from the SD card; no time-dependent work before time is valid
+- [x] **Robust MCU link**: paced, chunked and acknowledged UART protocol (see [OVERVIEW_DATAFLOW.md](docs_extensions_n_changes/overview/OVERVIEW_DATAFLOW.md))
+- [x] **MQTT / Home Assistant**: selected keys per device (values, alarm states, reception quality) with HA MQTT discovery, broker settings from the SD card
 - [x] GUI languages: English and German built in, more from the SD card
 - [ ] Pages generated from JSON on the SD card (today the start page is the static cistern view)
-- [ ] Export of archive data as CSV, weekly / monthly / yearly aggregation
-- [x] **MQTT / Home Assistant**: selected keys per device (values, alarm states, reception quality) with HA MQTT discovery, broker settings from the SD card
+- [ ] Export of archive data as CSV; weekly / monthly / yearly aggregation
 - [ ] Home Assistant entities shown on the display (HA → SenseCAP)
+
+---
+
+## Resilience: no gateway, no clock, no problem
+
+The device is built to run unattended on a window sill with no network and no battery-backed clock, and to
+keep its history honest anyway:
+
+* **No gateway, no cloud.** Uplinks are received and decrypted on the device. A broker is optional and only
+  used for Home Assistant.
+* **Time without an RTC.** Time is taken from SNTP, from the P2P mesh, or recovered from the last time saved
+  on the SD card. Mesh time carries a **quality tier** (NTP / MESH / ESTIMATED / NONE) so a trustworthy clock
+  propagates between nodes and an SD-recovered guess never masquerades as accurate.
+* **Archive integrity under estimated time.** While time is only an estimate, new samples are **not** written
+  into the archive with a drifting timestamp. They are buffered — primarily in a reboot-safe spill file on the
+  SD card, so a node can buffer for a long time without a clock — and **back-dated** into the archive with a
+  single offset once real time returns (paced, non-blocking, so weeks of backlog never stall the device).
+  Meanwhile the history graph renders at 50 % opacity to show the values are provisional.
+* **Card removal and power loss.** The archive queues in RAM when the card is pulled; the UART link never
+  blocks on SD I/O. The spill buffer survives reboots.
+
+The mechanism and its field verification are in
+[NEXT_STEPS.md](docs_extensions_n_changes/NEXT_STEPS.md) (sections 0g–0i) and
+[OVERVIEW_DATAFLOW.md](docs_extensions_n_changes/overview/OVERVIEW_DATAFLOW.md).
 
 ---
 
@@ -71,20 +147,36 @@ client was replaced by a publisher with Home Assistant discovery (see [Home Assi
 └───────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
+* **Master node:** has the sensor session keys, decrypts uplinks, forwards the decrypted frame to the RP2040
+  and retransmits it over P2P (mesh AES-CTR, piggybacked UTC).
+* **Listener node:** no keys; ignores direct sensor uplinks and only uses the master's P2P retransmit.
+
 The detailed, code-verified maps are in [`docs_extensions_n_changes/overview/`](docs_extensions_n_changes/overview/).
 Rules for contributors (human and AI) are in [`AGENTS.md`](AGENTS.md).
 
 ---
 
-## SD card
+## SD card and configuration
 
-The SD card carries the whole application configuration. A reference set (dummy keys only) is in
-[`sdcontent/`](sdcontent/); the layout, the JSON schemas and the split between `decoder/*.json`
-(sensor hardware) and `devices/*.json` (one installation: keys, offsets, virtual decoders,
-thresholds, limits, archive) are described in [OVERVIEW_SDCARD.md](docs_extensions_n_changes/overview/OVERVIEW_SDCARD.md).
+The SD card carries the whole application configuration. A reference set (**dummy keys only**) is in
+[`sdcontent/`](sdcontent/). The card is formatted by the device (MBR with a FAT32 partition for config and a
+LittleFS partition for the archive) and can be exposed to a PC as USB mass storage from the settings.
 
-The card is formatted by the device (MBR with FAT32 + LittleFS partition); it can be exposed to a PC
-as USB mass storage from the settings.
+The configuration is split by role — this separation is the core idea of the project:
+
+| Folder | Role | Holds |
+|--------|------|-------|
+| `decoder/*.json` | **Hardware abstraction** of a sensor model, shared by every device using that hardware | payload mappings, datatypes, fport / encryption, commands, reactions |
+| `devices/*.json` | **One measuring installation** | address, keys, decoder reference, offsets, `virtual_decoder`, `thresholds`, `limits`, `display_config`, `archive` |
+| `config/*.json` | Global device configuration | radio (RF) config, MQTT broker, units |
+| `gui/` | GUI assets | languages, fonts, stored preferences, (future) JSON pages |
+
+A decoder is written once per sensor **model**; a device JSON is one physical **installation** and references
+a decoder. Everything derived from a device — virtual decoder values, archive channels, alarms, telemetry —
+is bound to that device's address, so identical keys of different devices never mix.
+
+The layout, the JSON schemas and the archive format are described in
+[OVERVIEW_SDCARD.md](docs_extensions_n_changes/overview/OVERVIEW_SDCARD.md).
 
 ---
 
@@ -120,6 +212,11 @@ After adding or removing a project component (e.g. `components/esp_lcd`), run `i
 ./dev rp2040 upload
 ./dev rp2040 monitor
 ```
+
+### Pre-built binaries (click deploy)
+
+[`click_deploy/`](click_deploy/) holds ready-to-flash binaries for both MCUs plus one-click flash scripts for
+Linux / macOS / Windows. Refresh the binaries from a local build with `click_deploy/sync_from_build.sh`.
 
 ---
 
@@ -196,6 +293,9 @@ Serial console on the ESP32-S3 USB port (prompt `Indicator>`):
 | `lcd_rgb_reinit` | Diagnostics: full restart of the RGB LCD engine |
 | `mqtt` | MQTT configuration (password hidden), connection state and published entities |
 
+The RP2040 has its own USB console (archive dump / range queries); see
+[OVERVIEW_RP2040.md](docs_extensions_n_changes/overview/OVERVIEW_RP2040.md).
+
 ---
 
 ## Diagnostics
@@ -209,6 +309,9 @@ Every 30 s (only when there was activity), switchable by defines:
 | `[RENDER]` | ESP32 | `LV_PORT_RENDER_DIAG` (`main/lv_port.h`) | rendered frames, render time avg/max, total RGB stream restarts, longest gap between touch reads while pressed, longest touch read, longest LVGL lock hold by another task (with task name) |
 
 A growing "RGB restarts total" means bounce buffer underruns happened (each is now recovered automatically).
+
+Verbose per-domain debug logging (LoRa, P2P, LittleFS, UART, …) is **off** in release builds; re-enable a
+domain by un-commenting its `#define` in `rp2040/src/debug_log.hpp` (RP2040) or `main/util/debug_log.h` (ESP32).
 
 ---
 
@@ -240,7 +343,7 @@ by itself (MQTT discovery), no YAML needed.
 * Without `/config/mqtt.json` the SenseCAP makes no network connection to any broker.
 * `mqtts://` works with the ESP-IDF CA bundle or a PEM file on the SD card (`ca_file`).
 
-Topics, payloads and the discovery cleanup: [OVERVIEW_DATAFLOW.md §7](docs_extensions_n_changes/overview/OVERVIEW_DATAFLOW.md).
+Topics, payloads and the discovery cleanup: [OVERVIEW_DATAFLOW.md](docs_extensions_n_changes/overview/OVERVIEW_DATAFLOW.md).
 
 ---
 
@@ -253,6 +356,7 @@ Topics, payloads and the discovery cleanup: [OVERVIEW_DATAFLOW.md §7](docs_exte
 | [OVERVIEW_RP2040.md](docs_extensions_n_changes/overview/OVERVIEW_RP2040.md) | RP2040 core split, files, data path |
 | [OVERVIEW_SDCARD.md](docs_extensions_n_changes/overview/OVERVIEW_SDCARD.md) | SD card layout, JSON schemas, archive |
 | [OVERVIEW_DATAFLOW.md](docs_extensions_n_changes/overview/OVERVIEW_DATAFLOW.md) | End-to-end flows, P2P frames, UART packet table, flow control |
+| [PROTOCOL_SUPPORT.md](docs_extensions_n_changes/PROTOCOL_SUPPORT.md) | LoRaWAN + EM500-SWL coverage |
 | [components/esp_lcd/CISTERN_PATCH.md](components/esp_lcd/CISTERN_PATCH.md) | Local ESP-IDF RGB driver patch |
 
 ---
@@ -261,7 +365,9 @@ Topics, payloads and the discovery cleanup: [OVERVIEW_DATAFLOW.md §7](docs_exte
 
 | Component | Version |
 |-----------|---------|
-| Firmware (ESP32-S3 + RP2040) | early beta (branch `feat/binary-archive-device-config`) |
+| Firmware (ESP32-S3 + RP2040) | **Release 1.0** (`v1.0.0`) |
 | Based on | Love4yzp/sensecap-indicator-ha v1.1.0 |
 
 License: MIT (see [LICENSE](LICENSE)).
+</content>
+</invoke>

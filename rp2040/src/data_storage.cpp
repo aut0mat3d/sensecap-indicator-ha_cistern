@@ -34,6 +34,18 @@ static bool g_time_valid = false;
 static uint8_t g_time_flags = 0;
 static bool g_time_trusted = false;   /* TIME_FLAG_ACCURATE (NTP/MESH), not an SD-recovered estimate */
 
+/* Retro-fill offset applied to estimated-origin records at drain time; set once at the
+ * ESTIMATED->trusted edge by data_storage_retrofill_arm(). */
+static int64_t s_retrofill_offset = 0;
+static bool    s_retrofill_armed  = false;
+
+#if CISTERN_BUFFER_ON_UNTRUSTED_TIME
+/* SD-backed spill cursors (the file itself lives on LittleFS; see SPILL_FILE_PATH below). */
+static uint32_t s_spill_size      = 0;      /* bytes appended so far (write position / EOF) */
+static uint32_t s_spill_read      = 0;      /* drain read cursor in bytes */
+static bool     s_spill_boot_done = false;  /* stale spill of a previous session discarded this boot */
+#endif
+
 // ============================================================================
 // Static State
 // ============================================================================
@@ -162,6 +174,15 @@ void data_storage_init(SdFat32* sd) {
     g_time_valid = false;
     g_time_flags = 0;
     g_time_trusted = false;
+    s_retrofill_offset = 0;
+    s_retrofill_armed = false;
+#if CISTERN_BUFFER_ON_UNTRUSTED_TIME
+    /* Spill is discarded lazily on the first LittleFS-mounted access (spill_boot_check); just reset
+     * the RAM-side cursors here (LittleFS is not mounted yet at this point). */
+    s_spill_size = 0;
+    s_spill_read = 0;
+    s_spill_boot_done = false;
+#endif
     LogSerial.println("[STORAGE] Data Storage Engine initialized.");
 }
 
@@ -535,10 +556,16 @@ bool data_storage_register_channel(const data_channel_config_t* config) {
 // ============================================================================
 
 /**
- * Records that cannot be written (LittleFS unmounted) are queued in a compact RAM ring
- * and written as soon as LittleFS is back. When the ring is full the oldest record is
- * dropped, so the most recent history survives a long card removal.
- * Capacity: 1024 records (~28 KB) = ~8 h for 10 channels on a 5-minute grid.
+ * Records that cannot be written (LittleFS unmounted, or time not yet trustworthy) are queued in a
+ * compact RAM ring and written as soon as the condition clears. When the ring is full the oldest
+ * record is dropped, so the most recent history survives.
+ * Capacity: 1024 records (~28 KB). The buffered time span is channel-count dependent, not a fixed
+ * "8 h": on a 5-minute grid it is 1024 / (active channels x 12/h), i.e. ~8.5 h at 10 channels but
+ * only ~1.3 h near the 64-channel archive maximum (16 LoRa devices x several keys + onboard/Grove).
+ * So the safe duration of a card removal / USB-MSC session shrinks as more channels are archived.
+ * While time is only estimated, buffering instead goes primarily to the SD-backed spill file (see
+ * SPILL_FILE_PATH below), so that case is reboot-safe and bounded only by free card space; this RAM
+ * ring is then just the fallback for the brief windows when LittleFS is unavailable.
  * Records reference their channel by key hash, so they survive a config reload.
  * The queue is drained in small portions by process_buckets() to keep the UART responsive.
  */
@@ -562,6 +589,20 @@ static size_t g_pending_head = 0;   /* Oldest queued record */
 static size_t g_pending_count = 0;
 static uint32_t g_pending_dropped = 0;
 
+/* ── SD-backed spill: a reboot-safe, ~unbounded disk extension of the RAM ring ──────────────────
+ * While LittleFS is mounted and time is untrusted, records are written straight to this file
+ * (same pending_record_t layout) instead of the volatile RAM ring, so the buffer survives reboots
+ * within a session and is bounded only by free card space. The RAM ring stays as the fallback for
+ * the brief windows when LittleFS is unavailable (card removed / USB-MSC). Drain: spill first
+ * (oldest), then ring; the file is removed once fully drained. */
+#if CISTERN_BUFFER_ON_UNTRUSTED_TIME
+static const char* SPILL_FILE_PATH   = "/data/pending_spill.bin";
+#define SPILL_REC_BYTES     ((uint32_t)sizeof(pending_record_t))   /* 28 B */
+#define SPILL_MIN_FREE_PCT  60u   /* keep >= this % of the partition free (covers the drain-time peak:
+                                   * the full spill plus the copy it writes into the archive coexist) */
+static pending_record_t s_spill_batch[PENDING_FLUSH_PER_TICK];  /* drain read buffer (static, ~896 B) */
+#endif
+
 static data_channel_t* find_channel_by_hash(uint32_t hash) {
     for (size_t i = 0; i < g_channel_count; i++) {
         if (g_channels[i].key_hash == hash) return &g_channels[i];
@@ -582,6 +623,131 @@ static void pending_push(uint32_t channel_hash, arc_level_t level, const void* r
     g_pending_count++;
 }
 
+/* Prepare a queued record for writing: if it is estimated-origin and the retro-fill offset has been
+ * armed, offset-correct its ts (first field of both arc_raw_record_t and arc_agg_record_t). Returns
+ * the clean arc_level_t. */
+static arc_level_t pending_prepare(pending_record_t* p) {
+    if ((p->level & PENDING_FLAG_RETROFILL) && s_retrofill_armed) {
+        uint32_t ts = 0;
+        memcpy(&ts, p->data, sizeof(ts));
+        int64_t c = (int64_t)ts + s_retrofill_offset;
+        if (c < 0) c = 0;
+        uint32_t cts = (uint32_t)c;
+        memcpy(p->data, &cts, sizeof(cts));
+    }
+    return (arc_level_t)(p->level & PENDING_LEVEL_MASK);
+}
+
+#if CISTERN_BUFFER_ON_UNTRUSTED_TIME
+/* Discard a spill file left by a previous boot session (its estimated clock base is gone, so its
+ * records are not exactly datable — policy "keep only the final session"). Runs once per boot, as
+ * soon as LittleFS is mounted. Returns false while LittleFS is unavailable. */
+static bool spill_boot_check(void) {
+    if (s_spill_boot_done) return true;
+    if (!littlefs_driver_is_mounted()) return false;
+    if (littlefs_driver_exists(SPILL_FILE_PATH)) {
+        littlefs_driver_remove(SPILL_FILE_PATH);
+        LogSerial.println("[STORAGE] Discarded stale spill of a previous session (keep-only-final-session)");
+    }
+    s_spill_size = 0;
+    s_spill_read = 0;
+    s_spill_boot_done = true;
+    return true;
+}
+
+static uint32_t spill_pending_records(void) {
+    return (s_spill_size > s_spill_read) ? (s_spill_size - s_spill_read) / SPILL_REC_BYTES : 0;
+}
+
+/* True while the spill file may still grow without dropping below SPILL_MIN_FREE_PCT free. */
+static bool spill_has_budget(void) {
+    int32_t total = littlefs_driver_total_bytes();
+    int32_t freeb = littlefs_driver_free_bytes();
+    if (total <= 0 || freeb < 0) return false;
+    uint32_t reserve = (uint32_t)((uint64_t)total * SPILL_MIN_FREE_PCT / 100u);
+    return (uint32_t)freeb > reserve + SPILL_REC_BYTES;
+}
+
+static bool spill_write_record(const pending_record_t* pr) {
+    if (!littlefs_driver_append_bytes(SPILL_FILE_PATH, pr, sizeof(*pr))) return false;
+    s_spill_size += sizeof(*pr);
+    return true;
+}
+
+/* Move RAM-ring records to the spill tail (they are newer than the spill's contents, so order is
+ * preserved), consolidating the backlog into one ordered on-disk queue while LittleFS is available. */
+static void spill_migrate_ring(void) {
+    if (g_pending_count == 0) return;
+    if (!spill_boot_check()) return;
+    while (g_pending_count > 0 && spill_has_budget()) {
+        if (!spill_write_record(&g_pending[g_pending_head])) return;
+        g_pending_head = (g_pending_head + 1) % PENDING_CAPACITY;
+        g_pending_count--;
+    }
+}
+
+/* Append one record to the spill file. Returns false (caller falls back to the RAM ring) when
+ * LittleFS is unavailable or the free-space budget is exhausted. */
+static bool spill_append(uint32_t channel_hash, arc_level_t level, const void* record, bool needs_ts_fix) {
+    if (!spill_boot_check()) return false;
+    spill_migrate_ring();            /* keep any ring records ahead of this new one (order) */
+    if (!spill_has_budget()) return false;
+    pending_record_t pr;
+    pr.channel_hash = channel_hash;
+    pr.level = (uint8_t)level | (needs_ts_fix ? PENDING_FLAG_RETROFILL : 0);
+    memset(pr.data, 0, sizeof(pr.data));
+    memcpy(pr.data, record, arc_record_size(level));
+    return spill_write_record(&pr);
+}
+
+/* Drain up to max_records from the spill file (oldest first) into the archive; paced, non-blocking.
+ * Removes the file once fully drained. Estimated-origin records are deferred until the offset is armed. */
+static size_t spill_drain(size_t max_records) {
+    if (!littlefs_driver_is_mounted()) return 0;
+    uint32_t avail = spill_pending_records();
+    if (avail == 0) return 0;
+
+    uint32_t want = (max_records && (uint32_t)max_records < avail) ? (uint32_t)max_records : avail;
+    if (want > PENDING_FLUSH_PER_TICK) want = PENDING_FLUSH_PER_TICK;
+
+    int32_t n = littlefs_driver_read_at(SPILL_FILE_PATH, s_spill_read, s_spill_batch, want * SPILL_REC_BYTES);
+    if (n <= 0) return 0;
+    uint32_t got = (uint32_t)n / SPILL_REC_BYTES;
+
+    size_t written = 0;
+    for (uint32_t i = 0; i < got; i++) {
+        pending_record_t* p = &s_spill_batch[i];
+        if ((p->level & PENDING_FLAG_RETROFILL) && !data_storage_time_is_trusted()) {
+            break;   /* estimated records: wait for trust + armed offset */
+        }
+        arc_level_t lvl = pending_prepare(p);
+        data_channel_t* ch = find_channel_by_hash(p->channel_hash);
+        if (ch && !arc_append(&ch->arc, lvl, p->data)) {
+            break;   /* write failed (LittleFS busy): retry next tick, cursor not advanced */
+        }
+        s_spill_read += SPILL_REC_BYTES;   /* advance (removed-channel records are dropped) */
+        written++;
+    }
+
+    if (spill_pending_records() == 0) {
+        littlefs_driver_remove(SPILL_FILE_PATH);
+        s_spill_size = 0;
+        s_spill_read = 0;
+        if (written > 0) LogSerial.println("[STORAGE] Spill fully drained to archive");
+    } else if (written > 0) {
+        DBG_LFS_PRINTF("Spill drain: %u written, %u left on disk",
+                       (unsigned)written, (unsigned)spill_pending_records());
+    }
+    return written;
+}
+#else
+static inline bool     spill_boot_check(void)        { return false; }
+static inline uint32_t spill_pending_records(void)   { return 0; }
+static inline void     spill_migrate_ring(void)      {}
+static inline bool     spill_append(uint32_t, arc_level_t, const void*, bool) { return false; }
+static inline size_t   spill_drain(size_t)           { return 0; }
+#endif /* CISTERN_BUFFER_ON_UNTRUSTED_TIME */
+
 size_t data_storage_flush_pending(size_t max_records) {
     if (g_pending_count == 0 || !littlefs_driver_is_mounted()) return 0;
 
@@ -594,7 +760,7 @@ size_t data_storage_flush_pending(size_t max_records) {
         if ((p->level & PENDING_FLAG_RETROFILL) && !data_storage_time_is_trusted()) {
             break;
         }
-        arc_level_t lvl = (arc_level_t)(p->level & PENDING_LEVEL_MASK);
+        arc_level_t lvl = pending_prepare(p);   /* strips the marker and offset-corrects if armed */
         data_channel_t* ch = find_channel_by_hash(p->channel_hash);
         /* Records of channels removed by a config change are dropped */
         if (ch && !arc_append(&ch->arc, lvl, p->data)) {
@@ -614,30 +780,13 @@ size_t data_storage_flush_pending(size_t max_records) {
 }
 
 void data_storage_retrofill_arm(int64_t offset_sec) {
-    /* Cheap in-RAM pass: shift every buffered estimated-origin record by the offset and clear its
-     * marker so the normal paced drain (process_buckets) can write it back-dated, oldest-first.
-     * ts is the first field of both arc_raw_record_t and arc_agg_record_t, so this is layout-agnostic. */
-    size_t idx = g_pending_head;
-    size_t fixed = 0;
-    for (size_t n = 0; n < g_pending_count; n++, idx = (idx + 1) % PENDING_CAPACITY) {
-        pending_record_t* p = &g_pending[idx];
-        if (!(p->level & PENDING_FLAG_RETROFILL)) continue;
-
-        uint32_t ts = 0;
-        memcpy(&ts, p->data, sizeof(ts));
-        int64_t corrected = (int64_t)ts + offset_sec;
-        if (corrected < 0) corrected = 0;
-        uint32_t cts = (uint32_t)corrected;
-        memcpy(p->data, &cts, sizeof(cts));
-
-        p->level &= PENDING_LEVEL_MASK;   /* released: drainable on the next tick */
-        fixed++;
-    }
-
-    if (fixed > 0) {
-        LogSerial.printf("[STORAGE] Retro-fill armed: corrected %u buffered record(s) by %+ld s\r\n",
-                         (unsigned)fixed, (long)offset_sec);
-    }
+    /* Record the single ESTIMATED->trusted offset; it is applied lazily per record at drain time
+     * (pending_prepare), which works uniformly for the RAM ring and the on-disk spill without
+     * rewriting the spill file. The paced drain then back-dates the buffered records oldest-first. */
+    s_retrofill_offset = offset_sec;
+    s_retrofill_armed  = true;
+    LogSerial.printf("[STORAGE] Retro-fill armed: offset %+ld s (%u on disk + %u in RAM pending)\r\n",
+                     (long)offset_sec, (unsigned)spill_pending_records(), (unsigned)g_pending_count);
 }
 
 static bool archive_write(data_channel_t* channel, arc_level_t level, const void* record) {
@@ -645,16 +794,30 @@ static bool archive_write(data_channel_t* channel, arc_level_t level, const void
 
 #if CISTERN_BUFFER_ON_UNTRUSTED_TIME
     /* Only an SD-recovered estimate so far: never pollute the archive with a drifting timestamp.
-     * Buffer the record (retro-fill marker) so its ts can be offset-corrected once real time arrives. */
+     * Buffer the record with a retro-fill marker — on the SD-backed spill (reboot-safe, ~unbounded)
+     * when LittleFS is mounted, else in the volatile RAM ring. */
     if (!data_storage_time_is_trusted()) {
-        pending_push(channel->key_hash, level, record, /*needs_ts_fix=*/true);
-        DBG_LFS_PRINTF("Buffered (time estimated): %s record of %s (%u pending)",
-                       lvl_name, channel->config.channel_key, (unsigned)g_pending_count);
+        if (spill_append(channel->key_hash, level, record, /*needs_ts_fix=*/true)) {
+            DBG_LFS_PRINTF("Spilled (time estimated): %s of %s (%u on disk)",
+                           lvl_name, channel->config.channel_key, (unsigned)spill_pending_records());
+        } else {
+            pending_push(channel->key_hash, level, record, /*needs_ts_fix=*/true);
+            DBG_LFS_PRINTF("Buffered RAM (time estimated): %s of %s (%u pending)",
+                           lvl_name, channel->config.channel_key, (unsigned)g_pending_count);
+        }
+        return false;
+    }
+
+    /* Trusted, but a spill backlog is still draining: queue the live value behind it (real ts, no
+     * marker) so the archive stays monotonic (corrected backlog ts <= sync time <= live ts). */
+    if (spill_pending_records() > 0) {
+        if (spill_append(channel->key_hash, level, record, /*needs_ts_fix=*/false)) return false;
+        pending_push(channel->key_hash, level, record, /*needs_ts_fix=*/false);
         return false;
     }
 #endif
 
-    /* Keep chronological order: while records are queued, new ones are queued behind them */
+    /* Keep chronological order: while RAM-ring records are queued, new ones are queued behind them */
     if (g_pending_count == 0 && arc_append(&channel->arc, level, record)) {
         return true;
     }
@@ -792,9 +955,15 @@ void data_storage_process_buckets(void) {
 
     uint32_t now = (uint32_t)time(NULL);
 
-    /* Write records queued while LittleFS was unavailable (bounded per tick) */
-    if (g_pending_count > 0) {
-        data_storage_flush_pending(PENDING_FLUSH_PER_TICK);
+    /* Drain the backlog, bounded per tick (non-blocking): the SD spill first (oldest), then the RAM
+     * ring. The spill is the primary buffer; migrate any ring records onto it so the backlog stays one
+     * ordered on-disk queue. When the spill budget is full the ring keeps the overflow and is drained
+     * directly below; when LittleFS is unavailable both drains are no-ops and the ring just holds. */
+    spill_boot_check();
+    spill_migrate_ring();
+    size_t drained = spill_drain(PENDING_FLUSH_PER_TICK);
+    if (drained < PENDING_FLUSH_PER_TICK && g_pending_count > 0) {
+        data_storage_flush_pending(PENDING_FLUSH_PER_TICK - drained);
     }
 
     for (size_t i = 0; i < g_channel_count; i++) {

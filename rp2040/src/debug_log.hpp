@@ -30,9 +30,9 @@ extern NonBlockingLog LogSerial;
 
 /* ── Debug Domain Flags (Uncomment to enable domain logging) ────────────── */
 // #define DEBUG_SD
-#define DEBUG_LORA
-#define DEBUG_P2P
-#define DEBUG_LITTLEFS
+// #define DEBUG_LORA
+// #define DEBUG_P2P
+// #define DEBUG_LITTLEFS
 // #define DEBUG_UART
 //#define DEBUG_I2C
 

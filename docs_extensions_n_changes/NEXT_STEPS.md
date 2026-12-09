@@ -3,11 +3,20 @@
 Living document: status, running verifications, next feature and backlog. Update it at the end of a
 session; remove items once they are committed and verified.
 
-Last update: 2026-12-09. **Archive integrity under unreliable time** (section 0h): a node on estimated time
-now buffers live samples in the pending RAM ring instead of archiving a drifting timestamp, and retro-fills
-the archive (offset-corrected, paced) once trustworthy time arrives; the history graph dims to 50 % meanwhile.
-Built clean and **field-verified** (buffer → MESH adoption from master → `+632 s` retro-fill of 7 records →
-monotonic seam, display un-greyed). Still UNCOMMITTED. **Time provenance / quality in the P2P mesh** (section 0g): mesh time now carries
+Last update: 2026-12-09. **Release 1.0 prep** (section 0j): debug domains disabled on both MCUs
+(RP2040 `DEBUG_LORA`/`DEBUG_P2P`/`DEBUG_LITTLEFS`, ESP32 `DEBUG_LORA`/`DEBUG_UART`/`DEBUG_P2P`) plus the
+ESP32 `LOG_MEM_INFO` heap-log loop; boot banner version `v1.1.0` (Seeed stock) → `v1.0.0`. Both MCUs built,
+flashed and live-verified on the PC-connected unit (0 DBG / 0 MEM lines, banner `v1.0.0`); `click_deploy`
+bundle synced (md5-identical to build). To commit + push + tag `v1.0.0` after the soak.
+**SD-backed spill buffer** (section 0i): the estimated-time buffer now lives
+primarily in a LittleFS spill file (`/data/pending_spill.bin`) — reboot-safe, bounded only by keeping ≥60 %
+of the card free — so a node can buffer for weeks without a time source and retro-fill it all (paced,
+non-blocking) once time returns; discarded on boot (keep-only-final-session). Built clean (`pio run`) and
+**field-verified** (spill-to-disk past the RAM window, boot-discard, `Retro-fill armed +46 s` → paced drain
+→ `Spill fully drained`, `arc_dump` seam monotonic 16 rec, quality flags preserved). UNCOMMITTED. **Archive integrity under unreliable time** (section 0h): a node on
+estimated time buffers instead of archiving a drifting timestamp and retro-fills on resync; history graph
+dims to 50 % meanwhile. Built clean and **field-verified** (buffer → MESH adoption → `+632 s`/`+65 s`
+retro-fill → monotonic seam, display un-greyed). Committed e8747c8. **Time provenance / quality in the P2P mesh** (section 0g): mesh time now carries
 a tier (NTP / MESH / ESTIMATED / NONE) + hop + NTP ref so a trustworthy clock propagates and an SD-fallback
 guess never does (worst cases 1 & 2), plus a reactive TIME offer that fixes a fresh node getting values but
 no time. Also: brightness learning now weights both bounding anchors by proximity, field-tuned brightness
@@ -26,7 +35,70 @@ detail page of section 3 is verified on the test unit, `interval_sec` (3.4) stil
 
 ---
 
-## 0h. Archive integrity under unreliable time — buffer + retro-fill (2026-12-09, UNCOMMITTED, built, FIELD-VERIFIED)
+## 0j. Release 1.0 preparation (2026-12-09, UNCOMMITTED)
+
+Quieting the firmware to "status + important only" for the release build and fixing the stale version hint:
+
+* **Debug domains off, both MCUs.** RP2040 `rp2040/src/debug_log.hpp`: `DEBUG_LORA` / `DEBUG_P2P` /
+  `DEBUG_LITTLEFS` commented out (SD/UART/I2C were already off). ESP32 `main/util/debug_log.h`:
+  `DEBUG_LORA` / `DEBUG_UART` / `DEBUG_P2P` commented out. The important events stay — they use
+  `LogSerial`/`ESP_LOGI` directly, not the `DBG_*` macros (e.g. `[STORAGE] …`, `Time synchronized`,
+  `[LINK]` 30 s link stats, WiFi/SNTP). Re-enable a domain by un-commenting its `#define`.
+* **ESP32 heap-log loop off.** `main/main.c` `LOG_MEM_INFO` `1` → `0` — the `while(1)` at the end of
+  `app_main` that logged `MEM: DRAM/PSRAM` every 10 s is now compiled out (the sibling `_heap_monitor_task`
+  was already commented). `app_main` now returns after init, which is fine (other FreeRTOS tasks run on).
+* **Boot banner version.** `main/main.c` `#define VERSION` `"v1.1.0"` (Seeed stock) → `"v1.0.0"`. The HA
+  `sw_version` (`esp_app_get_description()->version`) comes from `git describe`, so tagging `v1.0.0` at
+  commit makes HA show the clean release version instead of `rc6-9-g…`.
+
+Not touched (deliberate): the IDF WiFi stack's `retry to connect to the AP` logging (reflects a real
+condition — the PC-connected unit's configured AP is unreachable; suppressing IDF logs would hide genuine
+WiFi diagnostics); the `main/sensor/sensor_model.c` per-sample log is already runtime-gated to `ESP_LOG_NONE`
+(`VIEW_LOG == 0`).
+
+Both MCUs built, flashed and live-verified (0 DBG, 0 MEM, banner `v1.0.0`), `click_deploy` synced. Commit +
+push + tag `v1.0.0` after the soak.
+
+---
+
+## 0i. SD-backed spill buffer — reboot-safe, ~unbounded (2026-12-09, UNCOMMITTED, built, field-verified)
+
+Follow-up to §0h: the estimated-time buffer was the volatile 1024-record RAM ring (≈ 1.3–8.5 h depending on
+channel count, lost on every power cycle). Now, whenever LittleFS is mounted and time is untrusted, records
+go straight to the **spill file** `/data/pending_spill.bin` (same `pending_record_t` layout, append-only).
+Design agreed with the user:
+* **Scratch primary, RAM fallback:** `archive_write()` spills to disk; the RAM ring is used only while
+  LittleFS is unavailable (card out / USB-MSC) and is migrated onto the spill tail on the next tick.
+* **Keep-only-final-session:** a leftover spill from a previous boot is discarded in `spill_boot_check()`
+  (pre-reboot data is not exactly datable without an RTC — the off-duration is unmeasurable). So no session
+  markers; the drain sees only current-session records and applies **one** exact offset.
+* **≥60 % free, live-checked:** `spill_has_budget()` via `littlefs_driver_free_bytes()`/`total_bytes()` (new),
+  evaluated at spill time (not a boot snapshot). 60 % (not 30 %) because at drain time the full spill and the
+  copy it writes into the archive coexist. Over budget → overflow into the RAM ring.
+* **Drain (`spill_drain`, paced ≤32/tick in the 1 Hz loop):** `read_at` batches → `pending_prepare()` applies
+  the armed offset to retro-fill-flagged records → `arc_append` oldest-first; file `remove()`d when empty.
+  Live values during a long drain append to the spill tail (no marker) → written after the backlog
+  (monotonic). Crash-safe: a mid-drain reboot discards the spill (keep-only-final-session), so no duplicates.
+* **`retrofill_arm`** now just stores the single offset (`s_retrofill_offset`/`armed`); `pending_prepare()`
+  applies it per record for ring and spill uniformly (no in-place file edit).
+
+Files: `rp2040/src/data_storage.cpp` (spill_* helpers, archive_write, drain, retrofill_arm, init),
+`rp2040/src/littlefs_driver.cpp`/`.hpp` (`free_bytes`/`total_bytes`). No ESP32 change. Built: `pio run`
+clean (RAM 62.4 %). Switch `CISTERN_BUFFER_ON_UNTRUSTED_TIME` (default 1; 0 = legacy RAM-only §0h behavior).
+
+Field-verified 2026-12-09 on the PC-connected unit (isolated, no AP → ESTIMATED, time source via P2P master):
+spill grew across a reboot boundary (`Spilled (time estimated): … (N on disk)`, `Flush`=0); power-cycle
+mid-buffer → `Discarded stale spill of a previous session (keep-only-final-session)`; master on → P2P time →
+`Retro-fill armed: offset +46 s (11 on disk + 0 in RAM pending)` → `Spill fully drained to archive` in ~2 s
+(paced); `arc_dump depth raw` showed 16 strictly-monotonic records, all estimate-grid slots shifted by the
+one +46 s offset, the first post-sync live value trailing without offset, and the per-record quality flag
+(REAL/HOLD/ESTIMATED = fresh uplink vs. hold, independent of time trust) preserved through the drain.
+Deliberately skipped: USB-MSC out/in RAM-fallback migration (user call); the ≥60 % cap overflow is not
+practically reproducible on a 1 GB card with 28 B records.
+
+---
+
+## 0h. Archive integrity under unreliable time — buffer + retro-fill (2026-12-09, COMMITTED e8747c8, FIELD-VERIFIED)
 
 Follow-up to §0g, found by verifying node 0xA140 in SD-fallback (no AP, no peers): a node on estimated time
 wrote fresh samples **into the archive with the drifting estimated timestamp** (`Flush SUCCESS` at 08:56:10).
@@ -687,13 +759,11 @@ coupled ranges; battery page unchanged incl. cursor.
 
 ## 4. Backlog
 
-* **README.md rewrite (open work package, agreed 2026-12-08).** The current README is stale. Rewrite it
-  around this project's purpose and features: LoRaWAN sensors + LoRa P2P mesh (master/listener,
-  retransmit, piggybacked UTC), tank/level monitoring, onboard I2C sensors, SD archive, MQTT + Home
-  Assistant discovery; configuration via `/config` + `/decoder` + `/devices` JSON on SD (decoder =
-  hardware abstraction, device = one installation); and the successful real-world implementation with a
-  Milesight EM500-SWL. Use the `assets/` screenshots (cistern_view, settings_1/2, display_settings,
-  lora_diagnostics, alarms, alarm_settings, sd_management, level_detail) as the visual tour. Push after.
+* ~~**README.md rewrite (open work package, agreed 2026-12-08).**~~ **Done 2026-12-09** (part of the
+  Release 1.0 prep, §0j): rewritten around purpose + features (LoRaWAN without gateway, P2P mesh, tank
+  monitoring, resilience under unreliable time, SD config, MQTT/HA), a visual tour using all nine `assets/`
+  screenshots, the EM500-SWL real-world example, and the decoder-vs-device split; status → Release 1.0,
+  version table → `v1.0.0`. Push with the Release 1.0 commit.
 * ESP32 boot: `E (1780) uart: uart_write_bytes(1472): uart driver error` at every boot (seen since 2026-11-29 at least), a UART write before the driver is installed; harmless so far, find the caller.
 
 * Optional beta git tag once section 1 is verified.

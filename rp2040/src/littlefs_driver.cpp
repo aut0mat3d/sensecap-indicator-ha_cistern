@@ -376,6 +376,21 @@ int32_t littlefs_driver_file_size(const char* path) {
     return (int32_t)info.size;
 }
 
+int32_t littlefs_driver_total_bytes(void) {
+    if (!s_mounted) return -1;
+    /* 262144 blocks x 4096 B = 1 GB, fits in int32 (< 2 GB). */
+    return (int32_t)((uint64_t)s_cfg.block_count * s_cfg.block_size);
+}
+
+int32_t littlefs_driver_free_bytes(void) {
+    if (!s_mounted) return -1;
+    lfs_ssize_t used_blocks = lfs_fs_size(&s_lfs);   /* in-use blocks (may over-count shared metadata) */
+    if (used_blocks < 0) return -1;
+    int64_t free_blocks = (int64_t)s_cfg.block_count - (int64_t)used_blocks;
+    if (free_blocks < 0) free_blocks = 0;
+    return (int32_t)(free_blocks * (int64_t)s_cfg.block_size);
+}
+
 int32_t littlefs_driver_list_dir(const char* path, lfs_dir_visit_fn visit, void* ctx) {
     if (!s_mounted || !path || !visit) return -1;
 

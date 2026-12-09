@@ -3,10 +3,10 @@
 
 #include "esp_log.h"
 
-/* Debug domain switches (einkommentieren für verbose output) */
-#define DEBUG_LORA
-#define DEBUG_UART
-#define DEBUG_P2P
+/* Debug domain switches (uncomment for verbose output) */
+// #define DEBUG_LORA
+// #define DEBUG_UART
+// #define DEBUG_P2P
 
 #ifdef DEBUG_LORA
     #define DBG_LORA_LOGI(tag, fmt, ...) ESP_LOGI(tag, fmt, ##__VA_ARGS__)

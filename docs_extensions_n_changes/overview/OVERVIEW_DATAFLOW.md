@@ -198,10 +198,19 @@ sensor's LoRaWAN session keys (`nwk_skey` / `app_skey`), which live per device i
   releases it; the normal paced pending drain (≤ 32/tick) then back-dates it into the archive oldest-first,
   ahead of live writes, preserving the monotonic-ts invariant `arc_scan_range` relies on. Hourly/daily
   aggregation is likewise gated on trusted time, so no aggregate is produced for the estimated window
-  (raw is complete after retro-fill; a long estimated window may leave an hour/day aggregate gap). The RAM
-  buffer holds ~8 h for 10 channels and is lost on a reboot that happens before resync. The feature is
-  compile-switchable: `CISTERN_BUFFER_ON_UNTRUSTED_TIME` (default 1; 0 = legacy, estimated archives directly).
-  The 61 s re-push flag now follows `tier ≥ MESH` (not own-NTP only), so a MESH node keeps archiving.
+  (raw is complete after retro-fill; a long estimated window may leave an hour/day aggregate gap). The
+  feature is compile-switchable: `CISTERN_BUFFER_ON_UNTRUSTED_TIME` (default 1; 0 = legacy, estimated
+  archives directly). The 61 s re-push flag now follows `tier ≥ MESH` (not own-NTP only), so a MESH node
+  keeps archiving.
+* **SD-backed spill buffer (2026-12-09).** The estimated-time buffer is primarily the LittleFS file
+  `/data/pending_spill.bin` (not the volatile RAM ring): whenever LittleFS is mounted, records are appended
+  there immediately, so the buffer is **reboot-safe within a session** and bounded only by keeping ≥60 % of
+  the card free (live-checked). The RAM ring stays as the fallback for the brief windows LittleFS is
+  unavailable (card out / USB-MSC) and is migrated onto the spill tail when it returns. On boot a leftover
+  spill is discarded (**keep-only-final-session** — pre-reboot data cannot be exactly dated without an RTC).
+  The paced drain (≤32/tick) writes the spill (oldest first) then the ring into the archive; `pending_prepare`
+  applies the one armed retro-fill offset per record; the file is removed once fully drained. A node can thus
+  buffer for weeks offline and back-fill the whole span non-blocking once time returns.
 * **NEIGHBOUR.** Lets every node learn, per (sensor, node), the RSSI/SNR at which that node hears the sensor
   — the neighbour table (rename `lora_p2p_peer_t`). Receiving a sensor does not prove it hears us, so this
   plus the ACK of confirmed downlinks tells which node is best placed to reach a given sensor. Archive it
