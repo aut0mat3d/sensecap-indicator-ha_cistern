@@ -34,6 +34,7 @@ typedef struct {
     char key[32];                  /**< Telemetry key (e.g. "depth", "flowrate") */
     char rule_id[32];              /**< Threshold ID from JSON (e.g. "alarm_low") */
     char source_name[32];          /**< Device display name (e.g. "Hochbehälter") */
+    char needs[16];                /**< Gate: rule armed only while this boolean channel != 0 ("" = ungated) */
     alarm_severity_t severity;     /**< Alarm severity */
     threshold_op_t op;             /**< Comparison direction */
     float threshold_val;           /**< Calculated absolute threshold */

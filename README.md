@@ -365,7 +365,7 @@ Topics, payloads and the discovery cleanup: [OVERVIEW_DATAFLOW.md](docs_extensio
 
 | Component | Version |
 |-----------|---------|
-| Firmware (ESP32-S3 + RP2040) | **Release 1.0** (`v1.0.0`) |
+| Firmware (ESP32-S3 + RP2040) | **Release 1.1** (`v1.1.0`) |
 | Based on | Love4yzp/sensecap-indicator-ha v1.1.0 |
 
 License: MIT (see [LICENSE](LICENSE)).

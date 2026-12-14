@@ -13,6 +13,7 @@
  *          - CALC_SUBTRACT: Subtraction of source values (source[0] - source[1] - ...)
  *          - CALC_MULTIPLY: Multiplication of source values (source[0] * source[1] * ...)
  *          - CALC_DIVIDE: Division of source values (source[0] / source[1] / ...)
+ *          - CALC_IN_RANGE: Boolean gate — 1.0 if range_min <= source[0] < range_max, else 0.0
  *
  * @copyright © 2026, SenseCAP Cistern Extension
  */
@@ -38,7 +39,8 @@ typedef enum {
     CALC_AVERAGE,         /// Average of multiple sources
     CALC_SUBTRACT,        /// Subtraction: source[0] - source[1] - ... - source[n]
     CALC_MULTIPLY,        /// Multiplication: source[0] * source[1] * ... * source[n]
-    CALC_DIVIDE           /// Division: source[0] / source[1] / ... / source[n]
+    CALC_DIVIDE,          /// Division: source[0] / source[1] / ... / source[n]
+    CALC_IN_RANGE         /// Boolean gate: 1.0 if range_min <= source[0] < range_max, else 0.0
 } calc_type_t;
 
 // ============================================================================
@@ -101,6 +103,8 @@ typedef struct {
     char output_key[32];                  /// Key for the computed output (e.g., "volume")
     char unit[16];                        /// Unit of the output
     float corr_factor;                    /// Correction factor (default: 1.0)
+    float range_min;                      /// CALC_IN_RANGE: lower bound (inclusive)
+    float range_max;                      /// CALC_IN_RANGE: upper bound (exclusive)
 } virtual_decoder_config_t;
 
 // ============================================================================

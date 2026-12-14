@@ -3,7 +3,14 @@
 Living document: status, running verifications, next feature and backlog. Update it at the end of a
 session; remove items once they are committed and verified.
 
-Last update: 2026-12-09. **Release 1.0 prep** (section 0j): debug domains disabled on both MCUs
+Last update: 2026-12-14. **Released as `v1.1.0`** (section 0k): fixes the RP2040 freezing silently in
+the device-config stream (a burst reservation through the single-packet `uart_link_can_send()`) that left
+the ESP32 without any device — no telemetry, no archive, GUI frozen; device config now streamed in
+fragments and committed atomically on the ESP32; gated alarms (`in_range` vd + threshold `needs`);
+one central debug config per MCU with all periodic diagnostics off; hourly retention 48 → 720 h; host-side
+archive mirror service.
+
+Previous update: 2026-12-09. **Release 1.0 prep** (section 0j): debug domains disabled on both MCUs
 (RP2040 `DEBUG_LORA`/`DEBUG_P2P`/`DEBUG_LITTLEFS`, ESP32 `DEBUG_LORA`/`DEBUG_UART`/`DEBUG_P2P`) plus the
 ESP32 `LOG_MEM_INFO` heap-log loop; boot banner version `v1.1.0` (Seeed stock) → `v1.0.0`. Both MCUs built,
 flashed and live-verified on the PC-connected unit (0 DBG / 0 MEM lines, banner `v1.0.0`); `click_deploy`
@@ -35,6 +42,58 @@ detail page of section 3 is verified on the test unit, `interval_sec` (3.4) stil
 `TASKS.md` and the archived `docs_extensions_n_changes/old/` were removed (git history keeps them).
 
 ---
+
+## 0k. Release 1.1 (2026-12-14, released as `v1.1.0`)
+
+**1. Device-config stream froze the RP2040 (the main fix).** Symptom on the unit after flashing the
+`needs` firmware: ESP32 `Ignored frame from unknown DevAddr 0x05975DC9`, GUI showed no packets, a tap on
+the level graph logged `Device 0x05975DC9 not found`, and the archive stopped. Root cause, proven by a
+dual-console capture: `SYS_STATE_STREAM_DEV_CFG` gated the per-device burst (config + its `0x46` MQTT
+packet) with `uart_link_can_send(LORASENSORS_STREAM_CHUNK_SIZE)`. `can_send()` is a **single-packet** check
+and returns false for anything above `UART_LINK_MAX_PACKET` (1536 B). `needs[16]` × 8 thresholds grew
+`lora_device_config_t` from 1260 to 1388 B, the burst from 1479 to 1607 B → the gate was permanently false
+and the state machine never reached `RUNNING` (no stream, and no bucket flush / aggregation / SD-reload
+check either). The `static_assert` only covered one packet (1391 B), not the reservation. Fix:
+* `uart_link_can_queue(ring_bytes)` — ring-space check for a multi-packet burst; the stream uses it.
+* `static_assert(LORASENSORS_STREAM_CHUNK_SIZE <= UART_LINK_TX_RING_BYTES)` (burst always fits a drained
+  6 KB ring) and `static_assert(4 + sizeof(alarm_entry_t) <= UART_LINK_MAX_PACKET)` for the alarm stream.
+* A stall in `STREAM_DEV_CFG` longer than 5 s is now logged instead of silent.
+
+**2. Device config in fragments, committed atomically.** `0x3F` now carries ≤512 B fragments (header
+`wire_ver, dev_idx, total_devs, frag_idx, frag_count, total_bytes`; `LORA_DEV_CFG_*` in `rp2040.h` ⇄
+`indicator_rp2040.hpp`), so the struct may grow past one packet. The ESP32 stages them and swaps the whole
+set into `g_devices` only when every device is complete; `0x35` no longer clears the live list. A wire-version
+or struct-size mismatch (one MCU flashed stale) is logged as `WIRE MISMATCH` and the previous set is kept.
+Verified: `Streamed Device [1/1] … in 3 frag(s), 1388 B` → `Committed 1 streamed device(s) atomically`.
+
+**3. Gated alarms, Phase 1.** `calculation: "in_range"` virtual decoder (1.0 if `min ≤ x < max`, else 0.0)
+and threshold `"needs": "<channel>"`: the alarm is armed only while the gate channel is non-zero; a closed
+gate resets the damping counter and resolves an active alarm; an unknown or stale (>1 h) gate counts as
+**armed** (fail-safe). See [ALARM_GATING.md](ALARM_GATING.md). Damping semantics unchanged (N+1 samples).
+
+**4. One debug config per MCU.** ESP32 `main/util/debug_log.h`, RP2040 `rp2040/src/debug_log.hpp`; every
+switch `#define NAME 0|1`, `#ifndef`-guarded (`-DNAME=1` overrides), always tested with `#if`. Scattered
+ESP32 switches moved in; the split `RP2040_LINK_DIAG` (collect) / `UART_LINK_DIAG` (print) became one
+`UART_LINK_DIAG`; RP2040's duplicate `UART_LINK_DIAG` in `uart_link.hpp` removed. Off for the release:
+`UART_LINK_DIAG`, `LV_PORT_RENDER_DIAG` (`[RENDER]`), new `LORA_RF_DIAG_LOG` (the 30 s `[RF]` line only;
+the radio-side reads and the noise-episode events stay), new `LORA_IRQ_TRACE_LOG` (`RAW SX1262 IRQ` per
+interrupt; the IRQ counters stay).
+
+**5. Other.** Reference device JSONs: hourly retention of depth / flowrate 48 → 720 h. Host-side archive
+mirror (`scripts/sensecap_archive_mirror.py`, systemd user service, see `scripts/DIAGNOSTIC_SERVICES.md`).
+UART speed stays as is (decided against, see backlog note).
+
+**Version.** `PROJECT_VER` and the boot banner `VERSION` are `v1.1.0`. Correction to 0j: `PROJECT_VER`
+takes precedence over `git describe` and was already `"v1.1.0"` (Seeed stock leftover) at the `v1.0.0`
+release, so HA showed `sw_version v1.1.0` for that release — not `v1.0.0` as noted below. Both values are now
+bumped together (comment in `CMakeLists.txt`).
+
+**Verification.** Both MCUs built and flashed on the PC-connected unit; dual-console capture of the
+stream (above); user-confirmed: the level-graph tap opens the threshold config again, and the first frame
+after the fix decoded end to end (`depth 108 cm`, `volume 4.32 m3`, `inalarmrange 0` — correct, gate closed
+above 100 cm). No multi-hour soak for this release. Known data gap on that unit: no archive from ~11:10 to
+~12:50 CET on 2026-12-14 (frames were dropped while the device was unknown). `click_deploy` synced
+(md5-identical to the builds).
 
 ## 0j. Release 1.0 preparation (2026-12-09, released as `v1.0.0` — commit 3dd0d6b)
 
@@ -762,7 +821,104 @@ coupled ranges; battery page unchanged incl. cursor.
 
 ---
 
+## 3b. Archive mirror tool — host-side, serverless (prototype running 2026-12-11)
+
+`scripts/sensecap_archive_mirror.py` (uncommitted working-tree file). A standalone Python tool that
+keeps a complete local copy of the on-device SD archive on this PC, **without any server** (the project
+is meant to work serverless; MQTT/HA stay optional). It is the **proxy** that owns the RP2040 CDC
+console (`/dev/ttyACM0`), not a logger — read-only, only `arc_list` + `arc_range`. Data stays available
+locally regardless of when the tool runs.
+
+**State (prototype, works):**
+* SQLite store `~/sensecap_archive/mirror.sqlite`: `samples(dev,key,level,ts,value,vmin,vmax,cnt,flag)` +
+  `meta`. Incremental sync by per-`(dev,key,level)` high-water mark → `arc_range key level hwm+1 now+1 dev`;
+  `INSERT OR IGNORE` dedup. Self-heals gaps after the PC was suspended / off for days (pulls everything
+  still inside device retention, ~7 d raw).
+* Modes: `sync` (one-shot), `daemon` (interval), `plot` (matplotlib, time-range filter), `list`, `stats`,
+  `devices`.
+* **Unique device identification (hardened 2026-12-11):** binds to one SenseCAP by USB serial
+  (`bound_serial` + `bound_devaddr` recorded in the DB on first run); refuses any other board, refuses on
+  ambiguity (multiple `2886:0050` without `--serial`), verifies the port answers as an archive console and
+  the DevAddr matches before dumping. A Raspberry Pico (VID `2E8A`) and foreign SenseCAPs/SD cards are
+  never dumped. `devices` lists candidates without opening a port (no DTR reset on strangers).
+* **Deployed as a permanent user service:** `~/.config/systemd/user/sensecap-mirror.service`
+  (`enabled`, `Linger=yes` → survives reboot without login), pinned to serial `4250305031363914`,
+  120 s interval, `PYTHONUNBUFFERED=1` for live journal ticks. Documented in `scripts/DIAGNOSTIC_SERVICES.md`.
+
+**Open / next:**
+* Commit the tool + service doc (currently uncommitted).
+* Two explicit modes the user wants surfaced: **raw view** (7-day history + live actuals while running) and
+  **histories** (aggregated hour/day).
+* Mirror speed is **pacing-bound**, not baud-bound — the device dump is paced per poll + ~20 ms SD-SPI read
+  latency. Accepted; no action unless retention windows grow a lot (then see the UART-speed backlog note).
+* **Future vision (user, 2026-12-11):** per-weekday footprint (typical draw by weekday), same-day-last-week
+  overlay, whole-week vs. previous-week comparison, and outlier/anomaly detection on the cyclic draw
+  (see the field investigation in the `cistern-draw-cycle` note).
+
 ## 4. Backlog
+
+* **ESP32 build suppresses ALL compiler warnings.** The root `CMakeLists.txt` has
+  `add_compile_options(-fdiagnostics-color=always -w)`; `-w` silences every warning in every component, so
+  "builds without warnings" says nothing. Remove `-w` (at least for `main/`), triage the warning list
+  (expect many from upstream / Seeed code), then keep `main/` warning-clean. Not done for v1.1.0 on purpose.
+
+* **Gated alarms via a boolean channel + `needs` — Phase 1 SHIPPED in `v1.1.0` (section 0k,
+  [ALARM_GATING.md](ALARM_GATING.md)); Phase 2 / 3 below are still open.** (Design agreed 2026-12-14.)
+  **Root cause of the cyclic drawdown is solved (field, 2026-12-11):** a self-priming **overflow siphon**
+  at the Hochbehälter. Brim-full under snowmelt → the 2" overflow pipe primes → gravity siphons the
+  104–121 cm band empty in a ~55-min limit cycle. Harmless, but it trips `alarm_frate` on some cycles.
+  **Fix:** gate the alarm on a boolean channel. For the siphon: arm `alarm_frate` only while
+  `depth < 100 cm` (below the siphon band) — the overflow cycle never alarms, a genuine depletion below
+  100 cm still does.
+
+  **Code status checked 2026-12-14 (authoritative):** no boolean/range vd type exists — vd calc types are
+  all arithmetic → float ([virtual_decoder.hpp:31-42](../rp2040/src/virtual_decoder.hpp#L31-L42)). Thresholds
+  are parsed on the **RP2040** ([lorasensors.cpp:1008-1059](../rp2040/src/lorasensors.cpp#L1008-L1059)),
+  evaluated on the **ESP32** ([alarm_evaluator.c:89](../main/alarm/alarm_evaluator.c#L89), matches by
+  `dev_addr`+`key` only); `lora_threshold_config_t` has **no** dependency/`needs` field. The `type` JSON key
+  is already taken for volume geometry, so the vd operation must go in `calculation`, not `type`.
+
+  **Why this architecture works:** `alarm_evaluator_evaluate(dev_addr,key,value)` runs per incoming channel,
+  so a bool computed on the RP2040 and streamed as a named channel reaches the evaluator automatically —
+  solving the cross-channel problem (alarm on `level_gain`, gate on `depth`) without any value cache on the
+  ESP32 (the RP2040 blackboard `g_vd_outputs` already holds all per-device channel values).
+
+  **Phase 1 (ship the siphon fix): declarative `in_range` vd + `needs: "<channel>"` — DONE in `v1.1.0`**
+  (as built: `needs` is `char[16]`; the gate value cache lives in the ESP32 evaluator, stale after 1 h;
+  unknown or stale gate = armed).
+  ```jsonc
+  "virtual_decoder": { "inalarmrange": { "calculation": "in_range", "source_key": "depth",
+                                         "min": 0, "max": 100 } }   // 1.0 in-range else 0.0, unit from source
+  // threshold: { "id":"alarm_frate", "key":"level_gain", "needs":"inalarmrange", ... }
+  ```
+  - RP2040: new `CALC_IN_RANGE` in virtual_decoder.{hpp,cpp}; parse `min`/`max` in lorasensors.cpp; float 1/0.
+  - Threshold: add `needs` (char[32]) to `lora_threshold_config_t` (keep rp2040.h ↔ indicator_rp2040.hpp in
+    sync, AGENTS §5) + parse + UART-stream.
+  - ESP32 evaluator: cache the latest value of the `needs` channel per device; if gate is false/unknown, hold
+    the alarm and reset `consecutive_hits` (clean re-arm). Bool channel streamed but **not archived** (control
+    signal), MQTT only opt-in ([[mqtt-selective-publishing]]).
+
+  **Phase 2 (the elegant evolution): inline expression in `needs`, e.g. `"needs": "depth < 100"`.**
+  The RP2040 detects operators in the `needs` string at config-load, **compiles it once** into a hidden bool
+  vd (RPN token array, not re-parsed per sample), and replaces `needs` with that hidden channel name before
+  streaming — so the ESP32 evaluator still only ever sees `needs: "<channel>"`. `&&`/`||`/`==` then fall out
+  of the same engine (`"(depth < 100) && (pump == 1)"`). Numeric only first; a symbol table (`ON`→1) later.
+
+  **Phase 3 (optional): full `calculation: "expr"` vd** with a `formula` for arbitrary computed channels, not
+  just gates.
+
+  **Traps — binding requirements (not optional):**
+  1. **Fail-safe is #1:** a typo/parse-error/unknown-channel in a gate must **never silently disable a safety
+     alarm**. On error the gate falls to **armed** (alarm active) **and** a config error is logged loudly.
+  2. Compile the expression once at config load; allocation-light; operator whitelist; length/depth caps
+     ([[stability-over-speed]]).
+  3. **Staleness:** gate sources update at different rates (depth 5 min, pump event-driven) — per-channel
+     freshness check; stale → the #1 fail-safe path; plus `alarm_time_is_valid()`.
+  4. **Ordering:** update the gate bool **before** the gated value is evaluated (analogous to the P2P
+     UTC-before-dedup rule), else the gate lags one cycle.
+  5. Re-arming: gate false→true resets `consecutive_hits`; true→false mid-damping holds.
+  6. NaN / div0 / missing channel → the #1 error path.
+  Keep everything data-driven, no new compile constants ([[workarounds-behind-define]]).
 
 * ~~**README.md rewrite (open work package, agreed 2026-12-08).**~~ **Done 2026-12-09** (part of the
   Release 1.0 prep, §0j): rewritten around purpose + features (LoRaWAN without gateway, P2P mesh, tank
@@ -778,6 +934,26 @@ coupled ranges; battery page unchanged incl. cursor.
 * Wi-Fi core split.
 * Collapsible list scroll range.
 * CSV export of the archive; NTTW aggregation (weeks / months / years retention is parsed but not aggregated).
+* ~~**Retention bump `hours` 48 → ~720 (cheap win, 2026-12-11).**~~ **Done 2026-12-11** (JSON-only).
+  `depth` and `flowrate` `hours` 48 → **720** (~30 d) in both reference device JSONs
+  (`sdcontent/devices/Wasser_Hochbehaelter.json` + `Guest_Wasser_Hochbehaelter.json`); `battery_soc`
+  left at 24 (daily sensor, hour level moot). Cost is **LittleFS only, not RAM**: retention drops whole
+  4096-byte segments (`archive_store` header: *"retention is not limited by RAM"*), and an agg record is
+  23 B → 178/segment → ~24 KB/channel vs. ~8 KB before, ≈ +32 KB total — negligible next to the spill's
+  ≥60 % free-space reserve. `keep_entries` is `uint16`, 720 fits. **Takes effect only once the device's SD
+  card JSON is updated** (copy the edited device JSON to partition 1 `/devices/`); existing data and the
+  day level are unaffected — the hour level simply stops dropping segments as early.
+* **UART speeds — DECIDED AGAINST changing them (2026-12-11). Do not "optimise" this.** Documented here
+  precisely so the idea is not re-attempted. Two separate links, both deliberately left as-is:
+  * **Inter-MCU link (921600 Bd COBS):** tested, works, and **measured idle**. The compiled-in `[LINK]`
+    diagnostic (30 s window, `UART_LINK_DIAG` / `RP2040_LINK_DIAG`, both `1`) over 3 windows showed
+    **TX ~6 pkt / 114 B per 30 s, drops 0, queue max 21/6144 B (0.34 %), RX overflows 0.** The link is
+    over-provisioned by orders of magnitude; raising the baud buys nothing and only risks COBS framing /
+    paced-loop timing. Runtime stability has priority. Only reconsider if `[LINK]` ever shows real drops /
+    queue pressure (e.g. many more sensors), and then 2–3 Mbaud, not 500 k/1 M, with full re-verification.
+  * **Host-facing consoles:** ESP32 via CH340 (real UART) and RP2040 via native USB CDC. Raising these
+    toward the PC brings **nothing** — the archive-mirror dump speed is pacing-bound (per-poll + ~20 ms
+    SD-SPI read latency), not baud-bound (§3b). Not a bottleneck to chase.
 * JSON-generated pages from `/gui/pages/*.json`.
 * JSON parse buffer raised to 8 KB (temporary heap, `SD_JSON_PARSE_DOC`, 2026-11-30, built, flashed together with the next ESP32 build): check the `JSON uses N of 8192 B` lines after the first boot.
 * Python theme color tool (low priority).

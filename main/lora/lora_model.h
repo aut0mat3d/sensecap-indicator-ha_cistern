@@ -104,6 +104,7 @@ typedef struct __attribute__((packed)) {
     float    hysteresis_val;       /* Original hysteresis from JSON (e.g. 3.0 or 0.4) */
     uint8_t  damping;              /* Damping cycles (e.g. 0 or 2) */
     uint8_t  buzzer_mode;          /* 0=intermittent, 1=continuous, 2=off */
+    char     needs[16];            /* Gate: alarm armed only while this boolean channel != 0 ("" = ungated) */
     bool     valid;
 } lora_threshold_config_t;
 

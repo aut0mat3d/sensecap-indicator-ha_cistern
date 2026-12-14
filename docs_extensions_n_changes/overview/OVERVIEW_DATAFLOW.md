@@ -7,7 +7,7 @@
 ```
 RP2040 Core 1: SD_CHECK ─► LOAD_CFG: lorasensors_load_all() + data_storage_load_devices()
    ├─ 0x35 PUSH_LORA_CFG  (globals, RF, mesh, device count)   ─► ESP32 lora_model_on_rp2040_cfg_received()
-   └─ 0x3F PUSH_LORA_DEV  (one device per packet, ≥ 15 ms apart, only when the link queue has room) ─► ESP32 lora_model_on_rp2040_device_received()
+   └─ 0x3F PUSH_LORA_DEV  (one device per burst, in ≤512 B fragments, ≥ 15 ms apart, only when the link queue has room) ─► ESP32 lora_model_on_rp2040_device_received() (staged, committed atomically when the full set arrives)
       └─ 0x46 PUSH_MQTT_DEV  (MQTT key selection of the same device, always sent) ─► ESP32 mqtt_bridge_on_rp2040_mqtt_cfg()
 ESP32 → 0x3D GET_TIME → RP2040 → 0x3E RES_TIME (last saved UTC, offline clock recovery)
 ESP32 → 0x37 SET_TIME_CFG (POSIX TZ) / 0x3A SYNC_TIME (after NTP or P2P time)
@@ -349,8 +349,8 @@ Rule: a page may take longer to fill, but neither MCU may stall. No side sends l
 **RP2040 → ESP32** (`rp2040/src/uart_link.cpp`)
 * Every packet goes through `uart_link_send()` into a 6 KB ring buffer (both cores). Only core 1 transmits, in `uart_link_process()`.
 * Pacing: after a packet of *n* bytes the next one waits `max(2 ms, n / 32 B/ms)` (≈ 32 KB/s, about a third of the line rate). A 40 B telemetry packet is followed by 2 ms of silence, a 1 KB file packet by 32 ms.
-* Large or many packets are produced incrementally: the alarm history stream sends one entry per loop pass when `uart_link_can_send()` allows it (no `delay()`), device configs (`0x3F`) are streamed only when the whole chunk fits.
-* Maximum packet size `UART_LINK_MAX_PACKET` = 1536 B (below the 2048 B receive buffers on both sides; checked at compile time for `0x3F`).
+* Large or many packets are produced incrementally: the alarm history stream sends one entry per loop pass when `uart_link_can_send()` allows it (no `delay()`); a device config (`0x3F`) is streamed only when `uart_link_can_queue()` reports ring room for the whole burst (fragments + its `0x46`; `uart_link_can_send()` is a single-packet check and rejects anything above `UART_LINK_MAX_PACKET`, so it must never gate a burst — the burst size is `static_assert`ed to fit the 6 KB ring, and a stall >5 s is logged), and is split into ≤512 B fragments (header: `wire_ver, dev_idx, total_devs, frag_idx, frag_count, total_bytes`), so `lora_device_config_t` may grow past one packet. The ESP32 reassembles into a staging buffer and swaps it into the live device table only once every fragment of every device has arrived intact; a wire-version / struct-size mismatch (e.g. one MCU flashed stale) is logged loudly and the previous device set is kept — it never leaves the list empty.
+* Maximum packet size `UART_LINK_MAX_PACKET` = 1536 B (below the 2048 B receive buffers on both sides). One `0x3F` fragment (`LORA_DEV_CFG_FRAG_HDR` + `LORA_DEV_CFG_FRAG_PAYLOAD`) fitting is checked at compile time.
 
 **ESP32 → RP2040**
 * The alarm journal is uploaded by the UART task as acknowledged chunks of 4 entries: chunk *k+1* is sent only after `0xAC RES_ALARM_SAVE` for chunk *k* (the RP2040 writes each chunk to SD first). Missing or negative acks restart the upload from chunk 0 (3 attempts), then the journal stays dirty and is retried later.
@@ -388,7 +388,7 @@ Rule: a page may take longer to fill, but neither MCU may stall. No side sends l
 | `0x3C` | RES_CHART_DATA | R→E | req_id, status, step, count, points[]; LTTB mode: + window extremes (min f32, max f32, valid u8, §5) |
 | `0x3D` | CMD_GET_TIME | E→R | – |
 | `0x3E` | RES_TIME | R→E | last_utc(4) |
-| `0x3F` | PUSH_LORA_DEV | R→E | one device config |
+| `0x3F` | PUSH_LORA_DEV | R→E | one device-config fragment: `wire_ver, dev_idx, total_devs, frag_idx, frag_count, total_bytes(u16)` + ≤512 B payload; reassembled + committed atomically |
 | `0x40` | CMD_SET_THRESHOLD | E→R | patch threshold in device JSON on SD |
 | `0x41` | RES_SET_THRESHOLD | R→E | 1 = OK, 0 = ERR |
 | `0x42` | CMD_SET_OFFSET | E→R | patch offset in device JSON on SD |

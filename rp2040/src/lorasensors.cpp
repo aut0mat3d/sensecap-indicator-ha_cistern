@@ -620,20 +620,43 @@ bool lorasensors_stream_single_device(PacketSerial &ps, size_t dev_idx) {
         return false; /* All devices sent */
     }
 
-    /* Packet 0x3F: Stream single device chunk, followed by its MQTT selection (0x46) */
-    static_assert(3 + sizeof(lora_device_config_t) <= UART_LINK_MAX_PACKET,
-                  "lora_device_config_t no longer fits into one UART link packet");
-    uint8_t dev_buf[3 + sizeof(lora_device_config_t)];
-    dev_buf[0] = PKT_TYPE_PUSH_LORA_DEV;
-    dev_buf[1] = static_cast<uint8_t>(dev_idx);
-    dev_buf[2] = static_cast<uint8_t>(g_device_count);
-    memcpy(&dev_buf[3], &g_devices[dev_idx], sizeof(lora_device_config_t));
-    uart_link_send(dev_buf, sizeof(dev_buf));
+    /* Packet 0x3F: stream the device config in fixed-size fragments (so the struct may exceed one
+     * UART link packet), followed by its MQTT selection (0x46). The ESP32 reassembles and commits
+     * the whole device set atomically. Header layout: see LORA_DEV_CFG_* in indicator_rp2040.hpp. */
+    const uint16_t total_bytes = static_cast<uint16_t>(sizeof(lora_device_config_t));
+    const uint8_t  frag_count  = static_cast<uint8_t>(LORA_DEV_CFG_FRAG_COUNT);
+    static_assert(LORA_DEV_CFG_FRAG_HDR + LORA_DEV_CFG_FRAG_PAYLOAD <= UART_LINK_MAX_PACKET,
+                  "device-config fragment no longer fits into one UART link packet");
+    static_assert(LORA_DEV_CFG_FRAG_COUNT <= 255,
+                  "lora_device_config_t needs more than 255 fragments");
+    static_assert(LORASENSORS_STREAM_CHUNK_SIZE <= UART_LINK_TX_RING_BYTES,
+                  "one device burst no longer fits the UART TX ring: the stream would stall forever");
+
+    const uint8_t *src = reinterpret_cast<const uint8_t *>(&g_devices[dev_idx]);
+    uint8_t frag[LORA_DEV_CFG_FRAG_HDR + LORA_DEV_CFG_FRAG_PAYLOAD];
+
+    for (uint8_t f = 0; f < frag_count; f++) {
+        uint16_t off   = static_cast<uint16_t>(f) * LORA_DEV_CFG_FRAG_PAYLOAD;
+        uint16_t chunk = total_bytes - off;
+        if (chunk > LORA_DEV_CFG_FRAG_PAYLOAD) chunk = LORA_DEV_CFG_FRAG_PAYLOAD;
+
+        frag[0] = PKT_TYPE_PUSH_LORA_DEV;
+        frag[1] = LORA_DEV_CFG_WIRE_VER;
+        frag[2] = static_cast<uint8_t>(dev_idx);
+        frag[3] = static_cast<uint8_t>(g_device_count);
+        frag[4] = f;
+        frag[5] = frag_count;
+        frag[6] = static_cast<uint8_t>(total_bytes & 0xFF);
+        frag[7] = static_cast<uint8_t>(total_bytes >> 8);
+        memcpy(&frag[LORA_DEV_CFG_FRAG_HDR], src + off, chunk);
+        uart_link_send(frag, LORA_DEV_CFG_FRAG_HDR + chunk);
+    }
     lorasensors_send_mqtt_cfg(dev_idx);
 
-    LogSerial.printf("RP2040: Streamed Device [%u/%u]: '%s' (0x%08lX)\r\n",
+    LogSerial.printf("RP2040: Streamed Device [%u/%u]: '%s' (0x%08lX) in %u frag(s), %u B\r\n",
                   (unsigned)(dev_idx + 1), (unsigned)g_device_count,
-                  g_devices[dev_idx].device_name, (unsigned long)g_devices[dev_idx].dev_addr);
+                  g_devices[dev_idx].device_name, (unsigned long)g_devices[dev_idx].dev_addr,
+                  (unsigned)frag_count, (unsigned)total_bytes);
 
     return (dev_idx + 1 < g_device_count);
 }
@@ -1066,11 +1089,15 @@ bool lorasensors_load_all(SdFat32 &sd) {
 
                             th.op = op;
 
+                            /* Optional gate: this alarm is only armed while the referenced boolean
+                             * channel (e.g. an "in_range" virtual decoder) is non-zero. Empty = ungated. */
+                            strncpy(th.needs, t_item["needs"] | "", sizeof(th.needs) - 1);
+
                             th.valid = true;
 
-                            DBG_LORA_PRINTF("Loaded Threshold: Dev=0x%08X '%s' Key='%s' Val=%.2f %s (is_pct=%d) Op=%s Damp=%u Buzz=%u",
+                            DBG_LORA_PRINTF("Loaded Threshold: Dev=0x%08X '%s' Key='%s' Val=%.2f %s (is_pct=%d) Op=%s Damp=%u Buzz=%u Needs='%s'",
                                            dev.dev_addr, th.rule_id, th.key, th.threshold_val, th.unit,
-                                           th.is_percent ? 1 : 0, th.op == 0 ? "<" : ">", th.damping, th.buzzer_mode);
+                                           th.is_percent ? 1 : 0, th.op == 0 ? "<" : ">", th.damping, th.buzzer_mode, th.needs);
                         }
                     }
 
@@ -1217,6 +1244,17 @@ bool lorasensors_load_all(SdFat32 &sd) {
                             } else if (strcmp(calc_type, "divide") == 0) {
                                 vd.calculation = CALC_DIVIDE;
                                 strncpy(vd.unit, vd_config["unit"] | "", sizeof(vd.unit) - 1);
+                            } else if (strcmp(calc_type, "in_range") == 0) {
+                                /* Boolean gate (1.0/0.0) over [min, max); dimensionless output.
+                                 * Referenced by a threshold's "needs" to arm/disarm an alarm. */
+                                vd.calculation = CALC_IN_RANGE;
+                                vd.range_min = vd_config["min"] | 0.0f;
+                                vd.range_max = vd_config["max"] | 0.0f;
+                                strncpy(vd.unit, vd_config["unit"] | "", sizeof(vd.unit) - 1);
+                                if (vd.range_max <= vd.range_min) {
+                                    LogSerial.printf("[LORA] Dev 0x%08lX: vd '%s' in_range has max (%.2f) <= min (%.2f); gate will be constant 0\r\n",
+                                                     (unsigned long)dev.dev_addr, output_key, vd.range_max, vd.range_min);
+                                }
                             } else if (strcmp(vd_type, "rectangle") == 0 || strcmp(vd_type, "cylinder_vertical") == 0 ||
                                        strcmp(vd_type, "cylinder_horizontal") == 0 || strcmp(vd_type, "cone_frustum") == 0) {
                                 vd.calculation = CALC_VOLUME;

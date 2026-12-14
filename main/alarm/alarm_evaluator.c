@@ -12,6 +12,7 @@
 #include <math.h>
 #include "esp_log.h"
 #include "esp_event.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "view_data.h"
@@ -24,12 +25,78 @@ static size_t s_rules_count = 0;
 static SemaphoreHandle_t s_eval_mutex = NULL;
 static esp_event_handler_instance_t s_telem_handler_instance = NULL;
 
+/* ── Gate-channel value cache (for threshold "needs") ───────────────────────
+ * A rule with "needs" is armed only while the referenced boolean channel is non-zero.
+ * The channel's latest value is cached here as it flows through the evaluator, so the
+ * cross-channel gate needs no separate blackboard. Only channels actually referenced as a
+ * gate are cached (bounded, tiny). An unknown or stale gate is the FAIL-SAFE case: the rule
+ * stays ARMED — a typo or a dead gate channel must never silently disable a safety alarm. */
+#define ALARM_GATE_CACHE_SIZE 16
+#define ALARM_GATE_STALE_US   (3600LL * 1000000LL)  /* >1 h without update -> treat as unknown */
+
+typedef enum { GATE_OPEN, GATE_CLOSED, GATE_UNKNOWN } gate_state_t;
+
+static struct {
+    uint32_t dev_addr;
+    char     key[16];
+    float    value;
+    int64_t  ts_us;
+    bool     valid;
+} s_gate_cache[ALARM_GATE_CACHE_SIZE];
+
+/* caller holds s_eval_mutex */
+static bool _is_gate_channel(uint32_t dev_addr, const char *key) {
+    for (size_t i = 0; i < s_rules_count; i++) {
+        if (s_rules[i].dev_addr == dev_addr && s_rules[i].needs[0] &&
+            strcmp(s_rules[i].needs, key) == 0) return true;
+    }
+    return false;
+}
+
+/* caller holds s_eval_mutex */
+static void _gate_cache_update(uint32_t dev_addr, const char *key, float value) {
+    int free_slot = -1;
+    for (size_t i = 0; i < ALARM_GATE_CACHE_SIZE; i++) {
+        if (s_gate_cache[i].valid) {
+            if (s_gate_cache[i].dev_addr == dev_addr && strcmp(s_gate_cache[i].key, key) == 0) {
+                s_gate_cache[i].value = value;
+                s_gate_cache[i].ts_us = esp_timer_get_time();
+                return;
+            }
+        } else if (free_slot < 0) {
+            free_slot = (int)i;
+        }
+    }
+    if (free_slot < 0) {
+        ESP_LOGW(TAG, "Gate cache full; gate '%s' reads as unknown (fail-safe: armed)", key);
+        return;
+    }
+    s_gate_cache[free_slot].dev_addr = dev_addr;
+    strlcpy(s_gate_cache[free_slot].key, key, sizeof(s_gate_cache[free_slot].key));
+    s_gate_cache[free_slot].value = value;
+    s_gate_cache[free_slot].ts_us = esp_timer_get_time();
+    s_gate_cache[free_slot].valid = true;
+}
+
+/* caller holds s_eval_mutex */
+static gate_state_t _gate_state(uint32_t dev_addr, const char *needs) {
+    for (size_t i = 0; i < ALARM_GATE_CACHE_SIZE; i++) {
+        if (s_gate_cache[i].valid && s_gate_cache[i].dev_addr == dev_addr &&
+            strcmp(s_gate_cache[i].key, needs) == 0) {
+            if (esp_timer_get_time() - s_gate_cache[i].ts_us > ALARM_GATE_STALE_US) return GATE_UNKNOWN;
+            return (s_gate_cache[i].value != 0.0f) ? GATE_OPEN : GATE_CLOSED;
+        }
+    }
+    return GATE_UNKNOWN; /* never seen -> fail-safe */
+}
+
 /* ── Rule Management ────────────────────────────────────────────────────── */
 
 void alarm_evaluator_clear_rules(void) {
     if (s_eval_mutex) xSemaphoreTake(s_eval_mutex, portMAX_DELAY);
     memset(s_rules, 0, sizeof(s_rules));
     s_rules_count = 0;
+    memset(s_gate_cache, 0, sizeof(s_gate_cache));
     if (s_eval_mutex) xSemaphoreGive(s_eval_mutex);
     ESP_LOGI(TAG, "All alarm evaluation rules cleared from RAM");
 }
@@ -96,9 +163,35 @@ void alarm_evaluator_evaluate(uint32_t dev_addr, const char *key, float value) {
 
     xSemaphoreTake(s_eval_mutex, portMAX_DELAY);
 
+    /* Keep the gate-value cache fresh if this channel gates any rule of this device */
+    if (_is_gate_channel(dev_addr, key)) {
+        _gate_cache_update(dev_addr, key, value);
+    }
+
     for (size_t i = 0; i < s_rules_count; i++) {
         alarm_eval_rule_t *r = &s_rules[i];
         if (r->dev_addr != dev_addr || strcmp(r->key, key) != 0) continue;
+
+        /* Gate: a rule with "needs" is armed only while that boolean channel is non-zero.
+         * CLOSED -> not applicable: clear the streak and resolve if currently tripped.
+         * UNKNOWN/stale -> FAIL-SAFE: fall through and evaluate (never silently disable). */
+        if (r->needs[0]) {
+            gate_state_t g = _gate_state(dev_addr, r->needs);
+            if (g == GATE_CLOSED) {
+                r->consecutive_hits = 0;
+                if (r->is_tripped) {
+                    r->is_tripped = false;
+                    char i18n_key[64];
+                    snprintf(i18n_key, sizeof(i18n_key), "threshold.%s", r->rule_id);
+                    const char *desc = gui_i18n_get(i18n_key);
+                    if (strcmp(desc, i18n_key) == 0) desc = r->rule_id;
+                    ESP_LOGI(TAG, "GATED OFF [%s] '%s' (needs '%s') -> resolving",
+                             r->source_name, r->rule_id, r->needs);
+                    alarm_resolve(r->source_name, desc);
+                }
+                continue;
+            }
+        }
 
         bool condition_met = false;
         bool recovery_met = false;

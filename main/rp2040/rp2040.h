@@ -148,11 +148,21 @@ enum pkt_type_data
     PKT_TYPE_LOCAL_TELEMETRY = 0xBC  /* Onboard and Grove I2C sensors */
 };
 
-/** UART link diagnostics (counters + periodic summary in the log). 0 = compiled out */
-#ifndef RP2040_LINK_DIAG
-#define RP2040_LINK_DIAG             1
-#endif
-#define RP2040_LINK_DIAG_PERIOD_MS   30000
+/* ── Device-config streaming wire format (0x3F fragments) ───────────────────
+ * lora_device_config_t is streamed RP2040 -> ESP32 in fixed-size fragments so the
+ * struct may grow past one UART_LINK_MAX_PACKET. Each 0x3F packet carries:
+ *   [0] type  [1] wire_ver  [2] dev_idx  [3] total_devs
+ *   [4] frag_idx  [5] frag_count  [6..7] total_bytes (uint16 LE = sizeof struct)
+ *   [8..] fragment payload
+ * The ESP32 reassembles into a staging buffer and commits the whole device set
+ * atomically only once every fragment of every device has arrived intact, so a
+ * truncated or size-mismatched stream can never leave the device list empty.
+ * Bump LORA_DEV_CFG_WIRE_VER on any lora_device_config_t layout change. */
+#define LORA_DEV_CFG_WIRE_VER      1
+#define LORA_DEV_CFG_FRAG_HDR      8
+#define LORA_DEV_CFG_FRAG_PAYLOAD  512
+
+/* UART link diagnostics (UART_LINK_DIAG, UART_LINK_DIAG_PERIOD_MS) now live in util/debug_log.h. */
 
 void esp32_rp2040_init(void);
 

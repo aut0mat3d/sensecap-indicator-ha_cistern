@@ -12,6 +12,7 @@
 #include "indev/indev.h"
 #include "lv_port.h"
 #include "sdkconfig.h"
+#include "debug_log.h"
 
 #define LV_PORT_BUFFER_HEIGHT        (brd->LCD_HEIGHT)
 #define LV_PORT_TASK_DELAY_MS        (5)

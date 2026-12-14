@@ -34,6 +34,17 @@ static lora_global_config_t g_rf_cfg;
 EXT_RAM_BSS_ATTR static lora_device_config_t g_devices[MAX_LORA_DEVICES];
 static uint8_t              g_device_count = 0;
 static bool                 g_radio_active = false;
+
+/* ── Device-config staging (0x3F fragment reassembly) ───────────────────────
+ * Streamed device fragments land in s_cfg_staging and are committed into the live g_devices
+ * only once every fragment of every announced device has arrived intact. A truncated, aborted
+ * or wire-/size-mismatched stream therefore leaves the live device list untouched instead of
+ * clearing it. Staged in PSRAM like g_devices. See lora_model_commit_staged_devices(). */
+EXT_RAM_BSS_ATTR static lora_device_config_t s_cfg_staging[MAX_LORA_DEVICES];
+static uint16_t             s_cfg_staging_bytes[MAX_LORA_DEVICES]; /* highest byte offset filled, per device */
+static uint8_t              s_cfg_staging_expected = 0;            /* device count announced by the 0x35 packet */
+static bool                 s_cfg_staging_active   = false;        /* a device stream is currently in progress */
+static bool                 s_cfg_staging_abort    = false;        /* a fragment was rejected: keep the live set */
 /* Radio (re)configuration requested by the UART task (0x35), applied by the LoRa task:
  * the SX1262 init takes ~250 ms (reset, calibration, TCXO start-up) and must neither block
  * UART reception nor touch the radio from a second task */
@@ -390,6 +401,9 @@ static void rf_diag_report(bool radio_idle) {
         rf_diag_read_health(&errors, &mode, &cmd);
     }
 
+    /* The reads above (counter reset, device-error clear) always run; only the print is
+     * switchable via LORA_RF_DIAG_LOG in util/debug_log.h. */
+#if LORA_RF_DIAG_LOG
     char ds[64] = "";
 #if LORA_DESENSE_WORKAROUND
     snprintf(ds, sizeof(ds), " | desense cleared %lu/%lu/%lu/%lu, failed %lu",
@@ -412,6 +426,10 @@ static void rf_diag_report(bool radio_idle) {
              (unsigned long)nss_err, (unsigned long)busy_err, (unsigned long)(busy_max_us / 1000),
              sync[0], sync[1], errors, mode, cmd, (unsigned long)s_radio_recover_count, ds,
              s_noise_ep_active ? " | NOISE EPISODE ACTIVE" : "");
+#else
+    (void)nss_err; (void)busy_err; (void)busy_max_us;
+    (void)sync; (void)errors; (void)mode; (void)cmd;
+#endif
     rf_diag_reset();
 }
 
@@ -2831,10 +2849,24 @@ void lora_model_on_rp2040_cfg_received(const uint8_t *buf, size_t len) {
 
     uint8_t expected_devices = buf[idx];
 
-    /* Reset device array and alarm evaluator in preparation for incoming streamed chunks */
-    g_device_count = 0;
-    memset(g_devices, 0, sizeof(g_devices));
-    alarm_evaluator_clear_rules();
+    /* Begin a new device-config stream. The live g_devices / alarm rules are left ACTIVE: the
+     * incoming fragments are staged and only swapped in atomically once the full set has arrived
+     * intact (lora_model_commit_staged_devices). A failed or mismatched stream thus never leaves
+     * the device list empty — it keeps whatever was working before. */
+    s_cfg_staging_expected = (expected_devices <= MAX_LORA_DEVICES) ? expected_devices : MAX_LORA_DEVICES;
+    s_cfg_staging_active   = true;
+    s_cfg_staging_abort    = false;
+    memset(s_cfg_staging_bytes, 0, sizeof(s_cfg_staging_bytes));
+
+    if (expected_devices == 0) {
+        /* RP2040 genuinely reports no configured devices: commit the empty set now. */
+        g_device_count = 0;
+        memset(g_devices, 0, sizeof(g_devices));
+        memset(s_device_status, 0, sizeof(s_device_status));
+        alarm_evaluator_clear_rules();
+        s_cfg_staging_active = false;
+        ESP_LOGI(TAG, "RP2040 announced 0 devices: live device list cleared.");
+    }
 
     /* Applied by lora_model_update() in the LoRa task */
     s_rf_apply_pending = true;
@@ -2852,67 +2884,123 @@ void lora_model_on_rp2040_cfg_received(const uint8_t *buf, size_t len) {
     ESP_LOGI(TAG, "Globals loaded. Expecting %u streamed devices from RP2040...", expected_devices);
 }
 
+/* Swap the fully staged device set into the live model and rebuild runtime state atomically.
+ * Called only once every announced device has been reassembled intact. */
+static void lora_model_commit_staged_devices(void) {
+    g_device_count = s_cfg_staging_expected;
+    memcpy(g_devices, s_cfg_staging, sizeof(g_devices));
+    memset(s_device_status, 0, sizeof(s_device_status));
+    alarm_evaluator_clear_rules();
+
+    for (uint8_t dev_idx = 0; dev_idx < g_device_count; dev_idx++) {
+        const lora_device_config_t *dev = &g_devices[dev_idx];
+
+        /* Initialize runtime status for watchdog tracking */
+        lora_device_status_t *st = &s_device_status[dev_idx];
+        st->dev_addr = dev->dev_addr;
+        strlcpy(st->name, dev->device_name, sizeof(st->name));
+
+        /* Nominal interval from device JSON "report_interval_sec" (RP2040 defaults it to 300 s) */
+        st->interval_sec = (dev->report_interval_sec > 0) ? dev->report_interval_sec : 300;
+        st->timeout_sec = (uint32_t)(st->interval_sec * 2.025f);
+        st->state = LORA_DEV_ST_WAITING;
+        st->last_seen_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+
+        ESP_LOGI(TAG, "Loaded Streamed Device [%u/%u]: Name='%s', DevAddr=0x%08lX (Watchdog Timeout: %lu s)",
+                 dev_idx + 1, g_device_count, dev->device_name, (unsigned long)dev->dev_addr,
+                 (unsigned long)st->timeout_sec);
+
+        /* Register dynamic thresholds for autonomous alarm evaluator */
+        for (uint8_t t = 0; t < dev->threshold_count; t++) {
+            const lora_threshold_config_t *th = &dev->thresholds[t];
+            if (!th->valid) continue;
+
+            /* If threshold is percentage-based, calculate physical value for live background evaluation */
+            float eval_val, eval_hyst;
+            lora_model_resolve_threshold(dev, th, &eval_val, &eval_hyst);
+
+            alarm_eval_rule_t rule = {
+                .dev_addr = dev->dev_addr,
+                .severity = (alarm_severity_t)th->severity,
+                .op = (threshold_op_t)th->op,
+                .threshold_val = eval_val,
+                .hysteresis_val = eval_hyst,
+                .damping = th->damping,
+                .buzzer_mode = th->buzzer_mode
+            };
+            strlcpy(rule.source_name, dev->device_name, sizeof(rule.source_name));
+            strlcpy(rule.rule_id, th->rule_id, sizeof(rule.rule_id));
+            strlcpy(rule.key, th->key, sizeof(rule.key));
+            strlcpy(rule.needs, th->needs, sizeof(rule.needs));
+
+            alarm_evaluator_register_rule(&rule);
+        }
+    }
+
+    s_cfg_staging_active = false;
+    s_cfg_staging_abort  = false;
+    ESP_LOGI(TAG, "Committed %u streamed device(s) atomically.", g_device_count);
+}
+
 void lora_model_on_rp2040_device_received(const uint8_t *buf, size_t len) {
-    if (len < 3 + sizeof(lora_device_config_t)) {
-        ESP_LOGE(TAG, "Device chunk truncated: got %u bytes", (unsigned)len);
+    if (len < LORA_DEV_CFG_FRAG_HDR) {
+        ESP_LOGE(TAG, "Device fragment runt: got %u bytes", (unsigned)len);
+        s_cfg_staging_abort = true;
         return;
     }
 
-    uint8_t dev_idx = buf[1];
-    uint8_t total_devs = buf[2];
+    uint8_t  wire_ver    = buf[1];
+    uint8_t  dev_idx     = buf[2];
+    uint8_t  total_devs  = buf[3];
+    uint8_t  frag_idx    = buf[4];
+    uint8_t  frag_count  = buf[5];
+    uint16_t total_bytes = (uint16_t)buf[6] | ((uint16_t)buf[7] << 8);
+    size_t   payload     = len - LORA_DEV_CFG_FRAG_HDR;
 
-    if (dev_idx >= MAX_LORA_DEVICES) {
-        ESP_LOGW(TAG, "Device index %u exceeds max limit (%d)", dev_idx, MAX_LORA_DEVICES);
+    if (!s_cfg_staging_active) {
+        /* A fragment arrived without a preceding 0x35 stream start: ignore, keep the live set. */
+        ESP_LOGW(TAG, "Device fragment with no active stream (dev %u) — ignored", dev_idx);
+        return;
+    }
+    if (s_cfg_staging_abort) return; /* this stream already failed; wait for the next 0x35 */
+
+    /* Wire-format / struct-size guard: catches a stale-flashed MCU on either side. A mismatch
+     * no longer corrupts or empties the device list — the previous working set is kept. */
+    if (wire_ver != LORA_DEV_CFG_WIRE_VER || total_bytes != sizeof(lora_device_config_t)) {
+        ESP_LOGE(TAG, "Device-config WIRE MISMATCH (ver rp=%u esp=%u, size rp=%u esp=%u) — keeping "
+                 "previous device set. Reflash BOTH MCUs from the same build.",
+                 wire_ver, LORA_DEV_CFG_WIRE_VER,
+                 (unsigned)total_bytes, (unsigned)sizeof(lora_device_config_t));
+        s_cfg_staging_abort = true;
         return;
     }
 
-    /* Copy device configuration */
-    memcpy(&g_devices[dev_idx], &buf[3], sizeof(lora_device_config_t));
-    if (dev_idx + 1 > g_device_count) {
-        g_device_count = dev_idx + 1;
+    if (dev_idx >= MAX_LORA_DEVICES || dev_idx >= s_cfg_staging_expected ||
+        total_devs > MAX_LORA_DEVICES || frag_count == 0 || frag_idx >= frag_count) {
+        ESP_LOGE(TAG, "Device fragment bounds bad (dev %u/%u exp %u, frag %u/%u) — aborting stream",
+                 dev_idx, total_devs, s_cfg_staging_expected, frag_idx, frag_count);
+        s_cfg_staging_abort = true;
+        return;
     }
 
-    const lora_device_config_t *dev = &g_devices[dev_idx];
-
-    /* Initialize runtime status for watchdog tracking */
-    lora_device_status_t *st = &s_device_status[dev_idx];
-    memset(st, 0, sizeof(lora_device_status_t));
-    st->dev_addr = dev->dev_addr;
-    strlcpy(st->name, dev->device_name, sizeof(st->name));
-    
-    /* Nominal interval from device JSON "report_interval_sec" (RP2040 defaults it to 300 s) */
-    st->interval_sec = (dev->report_interval_sec > 0) ? dev->report_interval_sec : 300;
-    st->timeout_sec = (uint32_t)(st->interval_sec * 2.025f);
-    st->state = LORA_DEV_ST_WAITING;
-    st->last_seen_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
-
-    ESP_LOGI(TAG, "Loaded Streamed Device [%u/%u]: Name='%s', DevAddr=0x%08lX (Watchdog Timeout: %lu s)",
-             dev_idx + 1, total_devs, dev->device_name, (unsigned long)dev->dev_addr, (unsigned long)st->timeout_sec);
-
-    /* Register dynamic thresholds for autonomous alarm evaluator */
-    for (uint8_t t = 0; t < dev->threshold_count; t++) {
-        const lora_threshold_config_t *th = &dev->thresholds[t];
-        if (!th->valid) continue;
-
-        /* If threshold is percentage-based, calculate physical value for live background evaluation */
-        float eval_val, eval_hyst;
-        lora_model_resolve_threshold(dev, th, &eval_val, &eval_hyst);
-
-        alarm_eval_rule_t rule = {
-            .dev_addr = dev->dev_addr,
-            .severity = (alarm_severity_t)th->severity,
-            .op = (threshold_op_t)th->op,
-            .threshold_val = eval_val,
-            .hysteresis_val = eval_hyst,
-            .damping = th->damping,
-            .buzzer_mode = th->buzzer_mode
-        };
-        strlcpy(rule.source_name, dev->device_name, sizeof(rule.source_name));
-        strlcpy(rule.rule_id, th->rule_id, sizeof(rule.rule_id));
-        strlcpy(rule.key, th->key, sizeof(rule.key));
-
-        alarm_evaluator_register_rule(&rule);
+    uint16_t off = (uint16_t)frag_idx * LORA_DEV_CFG_FRAG_PAYLOAD;
+    if ((size_t)off + payload > sizeof(lora_device_config_t)) {
+        ESP_LOGE(TAG, "Device fragment overflow (dev %u off %u + %u > %u) — aborting stream",
+                 dev_idx, (unsigned)off, (unsigned)payload, (unsigned)sizeof(lora_device_config_t));
+        s_cfg_staging_abort = true;
+        return;
     }
+
+    memcpy((uint8_t *)&s_cfg_staging[dev_idx] + off, &buf[LORA_DEV_CFG_FRAG_HDR], payload);
+    uint16_t end = off + (uint16_t)payload;
+    if (end > s_cfg_staging_bytes[dev_idx]) s_cfg_staging_bytes[dev_idx] = end;
+
+    /* Commit only when every announced device has its full struct reassembled (in-order,
+     * contiguous fragments over the reliable UART link). */
+    for (uint8_t d = 0; d < s_cfg_staging_expected; d++) {
+        if (s_cfg_staging_bytes[d] != sizeof(lora_device_config_t)) return;
+    }
+    lora_model_commit_staged_devices();
 }
 
 void lora_model_update(void) {
@@ -2945,6 +3033,7 @@ void lora_model_update(void) {
             if (irq & IRQ_CRC_ERROR)         s_rfd.irq_crc_err++;
             if (irq & IRQ_RX_DONE)           s_rfd.irq_rx_done++;
             if (irq & IRQ_RX_TX_TIMEOUT)     s_rfd.irq_timeout++;
+#if LORA_IRQ_TRACE_LOG
             ESP_LOGI(TAG, "RAW SX1262 IRQ: 0x%04X | Preamble:%d | SyncOk:%d | HdrOk:%d | HdrErr:%d | CrcErr:%d | RxDone:%d",
                      irq,
                      (irq & 0x0004) ? 1 : 0,  /* Bit 2: Preamble Detected */
@@ -2954,6 +3043,7 @@ void lora_model_update(void) {
                      (irq & 0x0040) ? 1 : 0,  /* Bit 6: CRC Error */
                      (irq & 0x0002) ? 1 : 0   /* Bit 1: RX Done */
             );
+#endif
         }
         /* Reception in progress (set first: a short frame can start and end within one poll) */
         if (irq & (IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID)) {

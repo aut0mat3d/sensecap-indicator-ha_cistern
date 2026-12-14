@@ -21,6 +21,11 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+/* Link diagnostics switch (UART_LINK_DIAG, UART_LINK_DIAG_PERIOD_MS): the single source is
+ * debug_log.hpp, the central debug-output config. Set it to 1 there (or -DUART_LINK_DIAG=1) to
+ * compile in the counters and the periodic summary on LogSerial. */
+#include "debug_log.hpp"
+
 /** Ring buffer size for queued packets (payload + 2 byte length header each) */
 #define UART_LINK_TX_RING_BYTES   6144U
 /** Largest single packet (before COBS); must stay below the 2048 B receive buffers */
@@ -29,13 +34,6 @@
 #define UART_LINK_MIN_GAP_MS      2U
 /** Pacing budget: ~32 KB/s, about a third of the 921600 Bd line rate */
 #define UART_LINK_BYTES_PER_MS    32U
-
-/** Link diagnostics (counters + periodic summary on LogSerial). 0 = compiled out */
-#ifndef UART_LINK_DIAG
-#define UART_LINK_DIAG            1
-#endif
-/** Interval of the diagnostic summary (only printed when there was traffic) */
-#define UART_LINK_DIAG_PERIOD_MS  30000U
 
 void uart_link_init(void);
 
@@ -46,9 +44,20 @@ void uart_link_init(void);
 bool uart_link_send(const uint8_t* data, size_t len);
 
 /**
- * @brief true if a packet of len bytes fits into the queue right now.
+ * @brief true if ONE packet of len bytes fits into the queue right now.
+ *        Always false for len > UART_LINK_MAX_PACKET — never use this to reserve room for a burst
+ *        of several packets; use uart_link_can_queue() for that.
  */
 bool uart_link_can_send(size_t len);
+
+/**
+ * @brief true if the ring has ring_bytes free right now, for a burst of several packets.
+ * @param ring_bytes Total ring demand of the burst: the sum of (packet length + 2 byte ring
+ *                   length prefix) over all packets. Each packet must still be <= UART_LINK_MAX_PACKET.
+ *        Callers static_assert(ring_bytes <= UART_LINK_TX_RING_BYTES), so a burst always fits a
+ *        drained ring and can never stall on size.
+ */
+bool uart_link_can_queue(size_t ring_bytes);
 
 /**
  * @brief Transmit at most one queued packet (via the global packetSerial) if its pacing slot

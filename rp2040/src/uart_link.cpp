@@ -72,6 +72,14 @@ bool uart_link_can_send(size_t len) {
     return fits;
 }
 
+bool uart_link_can_queue(size_t ring_bytes) {
+    if (ring_bytes == 0 || ring_bytes > UART_LINK_TX_RING_BYTES) return false;
+    mutex_enter_blocking(&s_link_mtx);
+    bool fits = (UART_LINK_TX_RING_BYTES - s_used) >= ring_bytes;
+    mutex_exit(&s_link_mtx);
+    return fits;
+}
+
 bool uart_link_send(const uint8_t* data, size_t len) {
     if (!data || len == 0 || len > UART_LINK_MAX_PACKET) {
         LogSerial.printf("[LINK] Packet rejected: type=0x%02X len=%u (max %u)\r\n",
@@ -121,6 +129,7 @@ static void diag_print_periodic(void) {
                      (unsigned)d.queue_hwm, (unsigned)UART_LINK_TX_RING_BYTES,
                      (unsigned long)d.rx_packets, (unsigned long)d.rx_bytes, (unsigned long)d.rx_overflows,
                      d.max_handler_type, (unsigned long)d.max_handler_us);
+
 }
 #endif
 

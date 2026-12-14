@@ -267,6 +267,8 @@ static void alarm_stream_step(void) {
     if (!s_alarm_stream_active) return;
 
     const size_t pkt_len = 4 + sizeof(alarm_entry_t);
+    static_assert(4 + sizeof(alarm_entry_t) <= UART_LINK_MAX_PACKET,
+                  "alarm history entry no longer fits one UART link packet: can_send() would stall forever");
     if (!uart_link_can_send(pkt_len)) return;
 
     alarm_entry_t entry;
@@ -1242,20 +1244,38 @@ void loop1()
 
         case SYS_STATE_STREAM_DEV_CFG: {
             static NonBlockingDelay dev_stream_timer(15); /* 15 ms pacing between device chunks */
-            static size_t current_stream_idx = 0;
+            static size_t   current_stream_idx = 0;
+            static uint32_t wait_since_ms = 0;
+            static bool     stall_logged = false;
 
-            /* Next device only when the link queue can take the whole chunk */
-            if (dev_stream_timer.check() && uart_link_can_send(LORASENSORS_STREAM_CHUNK_SIZE)) {
-                mutex_enter_blocking(&g_comm_mutex);
-                bool has_more = lorasensors_stream_single_device(packetSerial, current_stream_idx);
-                mutex_exit(&g_comm_mutex);
+            /* Next device only when the TX ring can take its whole burst (config fragments + MQTT
+             * selection). uart_link_can_queue(), NOT can_send(): the burst is several packets and
+             * exceeds one UART_LINK_MAX_PACKET, which can_send() always rejects (that silently froze
+             * this state forever once lora_device_config_t grew). */
+            if (dev_stream_timer.check()) {
+                if (uart_link_can_queue(LORASENSORS_STREAM_CHUNK_SIZE)) {
+                    wait_since_ms = 0;
+                    stall_logged = false;
+                    mutex_enter_blocking(&g_comm_mutex);
+                    bool has_more = lorasensors_stream_single_device(packetSerial, current_stream_idx);
+                    mutex_exit(&g_comm_mutex);
 
-                if (has_more) {
-                    current_stream_idx++;
+                    if (has_more) {
+                        current_stream_idx++;
+                    } else {
+                        current_stream_idx = 0;
+                        g_sys_state = SYS_STATE_RUNNING;
+                        LogSerial.printf("RP2040: All device chunks streamed successfully.\r\n");
+                    }
                 } else {
-                    current_stream_idx = 0;
-                    g_sys_state = SYS_STATE_RUNNING;
-                    LogSerial.printf("RP2040: All device chunks streamed successfully.\r\n");
+                    /* Never stall silently: the ring is not draining (link to the ESP32 stuck). */
+                    uint32_t now_ms = millis();
+                    if (wait_since_ms == 0) wait_since_ms = now_ms;
+                    if (!stall_logged && (now_ms - wait_since_ms) > 5000U) {
+                        LogSerial.printf("RP2040: Device stream waiting >5 s for TX ring room (%u B needed) - link not draining?\r\n",
+                                         (unsigned)LORASENSORS_STREAM_CHUNK_SIZE);
+                        stall_logged = true;
+                    }
                 }
             }
             break;

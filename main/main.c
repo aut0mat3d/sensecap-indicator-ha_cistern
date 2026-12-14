@@ -20,7 +20,7 @@
 #include "freertos/task.h"
 #include "lv_port.h"
 
-#define VERSION		 "v1.0.0"
+#define VERSION		 "v1.1.0"   /* boot banner; keep identical to PROJECT_VER in the root CMakeLists.txt */
 #define LOG_MEM_INFO 0
 #define SENSECAP \
 	"\n\

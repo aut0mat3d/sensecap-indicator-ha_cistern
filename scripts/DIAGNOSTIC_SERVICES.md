@@ -10,6 +10,9 @@ are tracked in this folder.
 > Status: not currently needed. Set up again manually only if a desense / reception
 > investigation is reopened. The firmware itself needs none of this at runtime.
 
+> Not to be confused with the **archive mirror** (section 3) — that one *is* a permanent,
+> enabled user service, because it is production data capture, not a debug helper.
+
 ## 1. Serial logger — `sensecap_serial_logger.py`
 
 Captures both consoles to timestamped logs in `~/sensecap_logs` and exposes a **command FIFO**
@@ -67,3 +70,56 @@ find ~/.config/systemd /etc/systemd /run/systemd -iname '*sensecap*'    # persis
 See also `sensecap_gap_analyze.py` (offline analysis of archive gaps from the captured logs).
 Background: `docs_extensions_n_changes/NEXT_STEPS.md` §2 (desense investigation) and the
 `project-status` notes from 2026-11-29/30.
+
+---
+
+## 3. Archive mirror — `sensecap_archive_mirror.py` (PERMANENT service)
+
+Unlike the two transient helpers above, this is a **permanent, enabled** user service: it is the
+serverless local capture of the on-device SD archive (SQLite at `~/sensecap_archive/mirror.sqlite`),
+read-only (`arc_list` + `arc_range` only). It is the **proxy** that owns `/dev/ttyACM0` — the serial
+logger (section 1) and this mirror cannot both own that port at once; stop one before using the other.
+Full design + roadmap: `NEXT_STEPS.md` §3b.
+
+**Where it stores data:** one portable local SQLite file, no server, no DB engine running:
+
+```
+~/sensecap_archive/mirror.sqlite          # the mirror DB (override with --db <path>)
+~/sensecap_archive/*.png                  # plot outputs from the `plot` mode land here too
+```
+
+Schema — two tables:
+* `samples(dev, key, level, ts, value, vmin, vmax, cnt, flag)`, PRIMARY KEY `(dev, key, level, ts)`.
+  The composite key + `INSERT OR IGNORE` makes every sync idempotent (re-syncing a window never
+  duplicates rows). `level` is `raw` / `hour` / `day`; `flag` is the archive quality flag
+  (REAL / HOLD / ESTIMATED, SOLID / DEGRADED).
+* `meta(k, v)` — the binding and sync progress: `bound_serial`, `bound_devaddr`, `last_sync`
+  (plus the per-channel high-water marks drive incremental `arc_range` pulls).
+
+The file is just a file: copy it, open it with `sqlite3`, or read it via the tool's `plot` / `stats`
+modes. The daemon writes into it incrementally every interval.
+
+**Unique device binding (important):** the tool binds to exactly one SenseCAP by USB serial
+(`bound_serial` + `bound_devaddr` stored in the DB on first run) and refuses any other board — so a
+Raspberry Pico (VID `2E8A`), a second RP2040 used for development, or another SenseCAP plugged in for
+flashing is **never** dumped. The current unit's serial is `4250305031363914` (DevAddr `05975DC9`).
+
+```bash
+# installed unit file (on disk, enabled, Linger=yes -> starts at boot without login):
+#   ~/.config/systemd/user/sensecap-mirror.service
+# ExecStart: python3 .../sensecap_archive_mirror.py daemon --interval 120 --serial 4250305031363914
+
+systemctl --user status  sensecap-mirror.service      # state + recent ticks
+journalctl --user -u sensecap-mirror.service -f       # follow live sync ticks
+systemctl --user restart sensecap-mirror.service      # e.g. after editing the script
+systemctl --user stop    sensecap-mirror.service      # free the port for the serial logger
+systemctl --user disable sensecap-mirror.service      # stop auto-start (keeps the unit file)
+
+# list all SenseCAP candidates on USB WITHOUT opening a port (no DTR reset on strangers):
+python3 scripts/sensecap_archive_mirror.py devices
+# bind a different unit (first run records it; or override explicitly):
+python3 scripts/sensecap_archive_mirror.py sync --serial <serial>
+```
+
+To migrate the mirror to a different physical unit, point `--serial` at the new serial (and start from a
+fresh DB, since `bound_devaddr` is recorded per DB).

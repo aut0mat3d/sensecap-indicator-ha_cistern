@@ -6,6 +6,7 @@
 
 #include "rp2040.h"
 #include "view_data.h"
+#include "debug_log.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -15,7 +16,7 @@ extern "C" {
 #define SENSOR_ERR_INVALID_TYPE -1
 #define SENSOR_ERR_MUTEX_FAIL   -2
 
-#ifdef VIEW_DEBUG
+#if VIEW_DEBUG
 extern const char* enum sensor_data_typeStrings[];
 #endif
 

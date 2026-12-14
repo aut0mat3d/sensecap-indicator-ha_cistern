@@ -85,6 +85,7 @@ typedef struct __attribute__((packed)) {
     float    hysteresis_val;       /* Original hysteresis from JSON (e.g. 3.0 or 0.4) */
     uint8_t  damping;              /* Damping cycles (e.g. 0 or 2) */
     uint8_t  buzzer_mode;          /* 0=intermittent, 1=continuous, 2=off */
+    char     needs[16];            /* Gate: alarm armed only while this boolean channel != 0 ("" = ungated) */
     bool     valid;
 } lora_threshold_config_t;
 
@@ -266,12 +267,23 @@ void lora_telemetry_send_dynamic(PacketSerial& ps, uint32_t dev_addr, uint32_t f
 
 void lorasensors_push_globals(PacketSerial &ps, bool valid_cfg);
 /**
- * @brief Stream one device to the ESP32: configuration (0x3F) followed by its MQTT key selection (0x46).
- *        The caller checks uart_link_can_send(LORASENSORS_STREAM_CHUNK_SIZE) first.
+ * @brief Stream one device to the ESP32: configuration (0x3F fragments) followed by its MQTT key
+ *        selection (0x46). The caller checks uart_link_can_queue(LORASENSORS_STREAM_CHUNK_SIZE) first
+ *        (a multi-packet burst: never uart_link_can_send(), which caps at one UART_LINK_MAX_PACKET).
  * @return true if more devices follow.
  */
 bool lorasensors_stream_single_device(PacketSerial &ps, size_t dev_idx);
-#define LORASENSORS_STREAM_CHUNK_SIZE   (3 + sizeof(lora_device_config_t) + MQTT_PKT_MAX_SIZE)
+
+/* Number of 0x3F fragments one device config occupies on the wire. */
+#define LORA_DEV_CFG_FRAG_COUNT   ((sizeof(lora_device_config_t) + LORA_DEV_CFG_FRAG_PAYLOAD - 1) / LORA_DEV_CFG_FRAG_PAYLOAD)
+
+/* Worst-case TX-ring demand of one device burst, checked via uart_link_can_queue() before
+ * streaming: every config fragment (payload + fragment header + 2-byte ring length prefix)
+ * plus the device's MQTT selection packet and its own ring prefix. Asserted at compile time to
+ * fit UART_LINK_TX_RING_BYTES, so the stream can never stall on size. */
+#define LORASENSORS_STREAM_CHUNK_SIZE   (sizeof(lora_device_config_t) \
+                                         + LORA_DEV_CFG_FRAG_COUNT * (LORA_DEV_CFG_FRAG_HDR + 2) \
+                                         + MQTT_PKT_MAX_SIZE + 2)
 bool lorasensors_load_all(SdFat32 &sd);
 const lora_global_config_t& lorasensors_get_globals(void);
 const lora_device_config_t* lorasensors_find_device(uint32_t dev_addr);

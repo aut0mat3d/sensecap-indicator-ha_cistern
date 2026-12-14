@@ -108,7 +108,7 @@ static bool    s_upl_ack_ok = false;
 static int _alarm_send_save_chunk(uint8_t chunk_idx, uint8_t total_chunks, uint8_t count, const void *entries);
 static void _alarm_upload_update(void);
 
-#if RP2040_LINK_DIAG
+#if UART_LINK_DIAG
 typedef struct {
     uint32_t rx_bytes;
     uint32_t rx_packets;
@@ -131,17 +131,16 @@ static int64_t     s_diag_last_us = 0;
 static void _link_diag_periodic(void) {
     int64_t now = esp_timer_get_time();
     if (s_diag_last_us == 0) s_diag_last_us = now;
-    if (now - s_diag_last_us < (int64_t)RP2040_LINK_DIAG_PERIOD_MS * 1000) return;
+    if (now - s_diag_last_us < (int64_t)UART_LINK_DIAG_PERIOD_MS * 1000) return;
     s_diag_last_us = now;
 
     link_diag_t d = s_diag;
     memset(&s_diag, 0, sizeof(s_diag));
     if (d.rx_packets == 0 && d.tx_packets == 0 && d.rx_overflows == 0 && d.rx_decode_errors == 0) return;
-
     ESP_LOGI(TAG, "[LINK] %us: RX %lu pkt / %lu B, decode err %lu, oversized %lu, overflow %lu, line err %lu | "
                   "slowest handler 0x%02X %lu us | evt drops %lu, max post wait %lu us | "
                   "TX %lu pkt / %lu B, max write %lu us",
-             (unsigned)(RP2040_LINK_DIAG_PERIOD_MS / 1000),
+             (unsigned)(UART_LINK_DIAG_PERIOD_MS / 1000),
              (unsigned long)d.rx_packets, (unsigned long)d.rx_bytes, (unsigned long)d.rx_decode_errors,
              (unsigned long)d.rx_oversized, (unsigned long)d.rx_overflows, (unsigned long)d.rx_line_errors,
              d.max_handle_type, (unsigned long)d.max_handle_us,
@@ -158,12 +157,12 @@ static void _link_diag_periodic(void) {
  * @return true if posted, false if the event loop stayed congested (event dropped).
  */
 static bool _post_event(int32_t id, const void *data, size_t size, uint32_t timeout_ms) {
-#if RP2040_LINK_DIAG
+#if UART_LINK_DIAG
     int64_t t0 = esp_timer_get_time();
 #endif
     esp_err_t err = esp_event_post_to(view_event_handle, VIEW_EVENT_BASE, id, data, size,
                                       pdMS_TO_TICKS(timeout_ms));
-#if RP2040_LINK_DIAG
+#if UART_LINK_DIAG
     uint32_t waited = (uint32_t)(esp_timer_get_time() - t0);
     if (waited > s_diag.max_evt_wait_us) s_diag.max_evt_wait_us = waited;
     if (err != ESP_OK) s_diag.evt_drops++;
@@ -187,12 +186,12 @@ static int _uart_write_safe(uart_port_t uart_num, const void *src, size_t size) 
         return uart_write_bytes(uart_num, src, size);
     }
 
-#if RP2040_LINK_DIAG
+#if UART_LINK_DIAG
     int64_t t0 = esp_timer_get_time();
 #endif
     xSemaphoreTake(s_uart_tx_mutex, portMAX_DELAY);
     int written = uart_write_bytes(uart_num, src, size);
-#if RP2040_LINK_DIAG
+#if UART_LINK_DIAG
     uint32_t took = (uint32_t)(esp_timer_get_time() - t0);
     s_diag.tx_packets++;
     s_diag.tx_bytes += (written > 0) ? (uint32_t)written : 0;
@@ -775,7 +774,7 @@ static void esp32_rp2040_comm_task(void* arg) {
         chart_query_scheduler_update();
         /* Drive the acknowledged alarm journal upload (one chunk in flight at a time) */
         _alarm_upload_update();
-#if RP2040_LINK_DIAG
+#if UART_LINK_DIAG
         _link_diag_periodic();
 #endif
 		if(len > 0)
@@ -839,11 +838,11 @@ static void esp32_rp2040_comm_task(void* arg) {
 #endif
 						if(ret.status == COBS_DECODE_OK)
 						{
-#if RP2040_LINK_DIAG
+#if UART_LINK_DIAG
                             int64_t t0 = esp_timer_get_time();
 #endif
 							_packet_handle((uint8_t*)data, ret.out_len);
-#if RP2040_LINK_DIAG
+#if UART_LINK_DIAG
                             uint32_t took = (uint32_t)(esp_timer_get_time() - t0);
                             s_diag.rx_packets++;
                             if (took > s_diag.max_handle_us) {

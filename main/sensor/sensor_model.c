@@ -5,10 +5,10 @@
 #include "rp2040.h"
 
 #include "view_data.h"
-#define sensor_model_DEBUG 1
+#include "debug_log.h"
 // This defines an array of strings, one for each sensor type. The strings are
 // defined in the `SENSOR_TYPE_LIST` macro.
-#ifdef VIEW_DEBUG
+#if VIEW_DEBUG
 	#define X(type, str) str,
 const char* enum sensor_data_typeStrings[] = {SENSOR_TYPE_LIST};
 	#undef X
@@ -48,7 +48,7 @@ int update_sensor_data(const enum sensor_data_type type, uint8_t* p_data) {
 
 	float sensorValue;
 	memcpy(&sensorValue, p_data, sizeof(float));
-#if sensor_model_DEBUG == 1
+#if SENSOR_MODEL_DEBUG
 	ESP_LOGI(TAG, "%s: %.0f", get_sensor_name(type), sensorValue);
 #endif
 	process_sensor_data(&allSensorData[type], sensorValue); // Entry: Update the sensor data

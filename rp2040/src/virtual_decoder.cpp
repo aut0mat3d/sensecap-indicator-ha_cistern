@@ -432,6 +432,14 @@ static bool process_virtual_decoders(uint32_t dev_addr, uint32_t fcnt,
                     }
                     break;
                 }
+                case CALC_IN_RANGE: {
+                    /* Boolean gate: 1.0 if the single source is within [range_min, range_max), else 0.0.
+                     * Used to gate alarms via a threshold's "needs" reference. */
+                    if (decoder->config.source_key_count == 0) { should_compute = false; break; }
+                    result = (source_values[0] >= decoder->config.range_min &&
+                              source_values[0] <  decoder->config.range_max) ? 1.0f : 0.0f;
+                    break;
+                }
                 default:
                     should_compute = false;
                     break;
